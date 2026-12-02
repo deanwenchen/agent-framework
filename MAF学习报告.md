@@ -43,6 +43,8 @@
 - [25. 关键概念对比速查](#25-关键概念对比速查)
 - [26. 纠错清单：旧文档错误对照](#26-纠错清单旧文档错误对照)
 - [27. 示例索引与学习路线](#27-示例索引与学习路线)
+- [28. 生产级实战用法（CallCenterDataSolution）](#28-生产级实战用法callcenterdatasolution)
+- [29. 上游变更日志](#29-上游变更日志b2a0b47cf--9fb8620f7)
 
 ---
 
@@ -54,6 +56,47 @@
 - **动手跑**：第 27 章有示例目录索引和推荐学习路线。
 
 > ⚠️ 验证说明：本报告的 API 均核对过 `dotnet/src/` 源码或 `dotnet/samples/` 示例。示例代码默认使用 **Microsoft Foundry**（环境变量 `FOUNDRY_PROJECT_ENDPOINT` / `FOUNDRY_MODEL`，默认模型 `gpt-5.4-mini`）。换成任何其他提供商（OpenAI、Azure OpenAI、Ollama……）用法完全一样，因为它们最终都变成一个 `IChatClient`。
+
+### 0.1 术语白话速查表（看不懂名词先查这里）
+
+| 术语 | 白话理解 |
+|---|---|
+| **Agent（智能体）** | 一个「有记性、会用工具、能被拦下来的客服」，不只是问答机器 |
+| **IChatClient** | 「模型通话器」——不管哪家模型，拿起这个话筒说话的方式都一样 |
+| **Session（会话）** | 一次对话的「档案袋」：聊天记录 + 各组件的私人物品都装里面 |
+| **StateBag** | 档案袋里的「分隔收纳格」，每个组件用自己的名字占一格 |
+| **序列化 / 反序列化** | 把内存里的对象「真空打包」成 JSON 文本存起来 / 「拆包还原」继续用 |
+| **中间件（Middleware）** | 「安检通道」：请求进去、响应出来都要逐层经过，每层都能检查/修改 |
+| **装饰器（Decorator）/ 洋葱模型** | 「套娃」：每层包着下一层。请求从外往里传，响应从里往外返 |
+| **冒泡** | 响应返回时，内层先处理、外层后处理——像气泡从水底往水面冒 |
+| **Provider（上下文提供者）** | 「资料员」：每次对话开始前，把记忆/客户资料/工具摆到模型桌上 |
+| **工具（Function Tool）** | 给模型用的「遥控器按钮」：模型决定按哪个、传什么参数，框架替它按 |
+| **工具循环** | 模型说「帮我查天气」→ 框架查 → 结果给模型 → 模型组织回答。可能来回好几轮 |
+| **审批（Approval）** | 危险操作前的「请示领导」：模型想按按钮，先停下来问人，人点头才按 |
+| **JSON Schema / 结构化输出** | 给模型一张「填空表格」，只能按格子填，不能自由发挥 |
+| **Token** | 模型的「字数单位」（1 个汉字约 1~2 个），计费和长度限制都按它算 |
+| **ContinuationToken（续传令牌）** | 「取件码」：任务没做完先给你个码，凭码稍后取结果/从断点继续 |
+| **PII** | 手机号、邮箱、姓名这类「能认出你是谁」的隐私信息 |
+| **护栏（Guardrail）** | 「安检门」：违禁词/危险内容进门就被拦下或替换 |
+| **Checkpoint（检查点）** | 「游戏存档」：流程走到哪、业务状态是什么，存下来，重启后读档继续 |
+| **超级步（SuperStep）** | 「回合制」：这一回合所有节点各走一步，全部走完才结算、进下一回合 |
+| **Fan-Out / Fan-In** | 「发卷子 / 收卷子」：同时发给全班做（并行），全收齐才批改（聚合） |
+| **RequestPort（请求端口）** | 流程里的「服务窗口」：走到这儿给你张"补材料通知单"就存档结束本次办理；材料递回来时读档接着办——不是傻等，详见 20.7 |
+| **游标（cursor）** | 「书签」：记着「摘要到第 12 条了」，下次从第 13 条读起，不重头读 |
+| **CAS / 乐观锁** | 改共享数据前先对版本号：「我基于第 3 版改的」，若别人已改成第 4 版就失败重来——像多人协作文档发现被改过就重读再改 |
+| **幂等** | 「电梯按钮」：按一次和按十次效果一样。重复的「确认」不会把退款执行两遍 |
+| **事实源（Source of Truth）** | 「原始账本」：最权威的那份数据；缓存只是抄本，丢了能重抄 |
+| **闭包（Closure）** | 「预填表格」：把 sessionId 提前填进中间件这张表，之后每次执行都带着它 |
+| **AsyncLocal** | 跟着异步流程走的「临时储物柜」：每个请求各用各的，互不串味 |
+| **DI / ServiceProvider** | 「零件仓库」：类需要依赖就去仓库领，不用自己造 |
+| **SSE** | 服务器往浏览器「一条一条推消息」，像微信消息逐条到达，不用等整包 |
+| **OTel / Span** | 给请求装「行车记录仪」：每段路程（模型调用/工具执行）耗时都记下来 |
+| **MCP** | 「通用插座标准」：别家把工具做成 MCP 服务器，你的 Agent 插上就能用 |
+| **A2A** | Agent 之间的「名片交换 + 打电话」：先拿名片（Agent Card）了解对方会什么，再通话协作 |
+| **Skills（技能包）** | 「外挂操作手册」：说明书 + 配套工具，Agent 现学现用 |
+| **RAG** | 「开卷考试」：回答前先去资料库翻相关内容，带着小抄答题 |
+| **Compaction（压缩）** | 对话太长时「把旧笔记抄成摘要」，近期原文保留，省 token |
+| **Embedding / 向量库** | 把文字变成「坐标」，意思相近的文字坐标相近——按坐标距离找相关记忆 |
 
 ---
 
@@ -233,7 +276,15 @@ Console.WriteLine(await agent.RunAsync(
     "Now add some emojis to the joke and tell it in the voice of a pirate's parrot.", session));
 ```
 
-**效果**：第二句里的「the joke」模型知道指第一句的海盗笑话——因为同一个 `session` 把历史带上了。
+**效果**（对话视角）：
+
+```text
+第1轮 [用户] Tell me a joke about a pirate.
+      [Agent] Why did the pirate...（笑话 A）
+第2轮 [用户] Now add some emojis to the joke and tell it in the voice of a pirate's parrot.
+      [Agent] 🦜 Squawk! Why did the pirate...（笑话 A + emoji + 鹦鹉腔）
+              ↑ 知道「the joke」= 笑话 A，因为同一个 session 带着第 1 轮历史
+```
 
 **触发条件**：两次 `RunAsync` 传**同一个 session 对象**。换 session = 换对话，互相不可见。
 
@@ -342,6 +393,29 @@ ChatClientAgent.RunCoreAsync                         [ChatClientAgent.cs:234]
 | **服务端管历史** | 服务返回 ConversationId（如 Foundry Agent 服务、OpenAI Conversations） | session 只记一个 `ConversationId`，每次请求带上它，服务端自己续历史。此时若你还配了 ChatHistoryProvider，默认**警告+抛异常+清空 Provider**（三个开关 `WarnOn/ThrowOn/ClearOnChatHistoryProviderConflict`，默认全 true，源码 `ChatClientAgentOptions.cs:87-105`） |
 
 > 用 `agent.CreateSessionAsync(conversationId)` 可以直接绑定一个服务端已有对话（`ChatClientAgent.cs:486`）。
+
+### 3.5 对话回放：一次带工具调用的聊天长什么样
+
+把 3.2 那次运行「翻译」成对话视角——**用户看到的**和**框架内部实际发生的**对照：
+
+```text
+── 第 1 轮 ────────────────────────────────────────────────────────
+[用户]      What is the weather like in Amsterdam?
+[助手]      （调用工具）GetWeather(location="Amsterdam")     ← FunctionCallContent
+[工具]      "The weather in Amsterdam is cloudy with a high of 15°C."
+                                                            ← FunctionResultContent
+[助手]      It's cloudy in Amsterdam, with a high of 15°C.  ← TextContent
+
+  用户控制台只看到最后一句；但 response.Messages 里以上 4 条都在，
+  并且这 4 条全部存进 session 历史。
+
+── 第 2 轮（同一个 session）──────────────────────────────────────
+[用户]      Say that again in French.
+[助手]      Il fait nuageux à Amsterdam, avec une maximale de 15°C.
+            ↑ 不需要再调工具——第 1 轮的 4 条消息已在历史里，模型直接知道「that」指什么
+```
+
+**要点**：工具调用不是「幕后黑盒」，它就是对话消息流里的一等公民（`FunctionCallContent` / `FunctionResultContent`）。遍历 `response.Messages` 的 `Contents` 就能打印完整过程——`Agent_Step20_DynamicFunctionTools/Program.cs` 正是这么做的（按 content 类型分色打印 Tool Call / Tool Result / Agent 文本）。
 
 ---
 
@@ -559,6 +633,8 @@ async Task<ChatResponse> ChatClientMiddleware(
 
 **是什么**：给每次运行「补充上下文」的组件——注入消息（记忆/RAG 结果/日历）、注入工具（待办操作）、追加指令，并在运行结束后「消化」结果（提取记忆、更新状态）。它**不是包装器**，是 ChatClientAgent 在准备阶段主动调用的贡献者。
 
+**白话理解**：Provider 是「资料员」——模型开口回答前，资料员把相关档案（客户信息、历史记忆、可用工具）摆到它桌上；回答结束后，资料员再把这轮对话里值得记的东西归档。它不拦截请求，只负责"备料"和"归档"。
+
 **什么时候用**：记忆、RAG、待办、模式管理、任何「每次对话都要带上/结束后要处理」的东西。MAF 的记忆/RAG/Harness 组件几乎全是 Provider。
 
 **真实 API**（`AIContextProvider.cs`）：
@@ -683,6 +759,139 @@ var middlewareEnabledAgent = originalAgent.AsBuilder()
 ```
 
 > 同一个 `Use` 方法靠**回调签名**区分是 Agent 中间件还是函数中间件：五参数 `(messages, session, options, innerAgent, ct)` 是 Agent 级；四参数 `(agent, FunctionInvocationContext, next, ct)` 是函数级。
+>
+> 三层同时使用时的**完整控制台输出时序**见 4.8。
+
+### 4.8 三层中间件同时使用：执行顺序与完整输出示例
+
+**顺序规则（源码 + 单元测试验证）**：
+
+| 层 | 前置（Pre）顺序 | 后置（Post）顺序 | 依据 |
+|---|---|---|---|
+| Agent 中间件 | 注册顺序（**先注册的最外层**，先执行） | **反序冒泡**（内层先执行，外层最后） | `AIAgentBuilder.Build` 反序应用工厂 |
+| 函数中间件 | 注册顺序 | 反序冒泡 | 单元测试断言 `First-Pre → Second-Pre → Function → Second-Post → First-Post`（`FunctionInvocationDelegatingAgentTests.cs:1721`） |
+| ChatClient 中间件 | 注册顺序（先 Use 的最外层）；**每轮 LLM 调用各触发一次** | 对称返回 | `ChatClientBuilder` 同语义 |
+| AIContextProvider | Invoking：列表顺序串行合并 | Invoked：列表顺序 | `ChatClientAgent.cs:828 / 540` |
+
+**白话理解**：把中间件想象成「公司审批链」——文件（请求）从外层往里传，每层领导先签个字（Pre）；办完后文件从里往外返，每层领导再签一次（Post）。**进去时谁先签字，出来时谁就最后签字**，这就是"冒泡"。
+
+**洋葱模型全景（以 Step11 的叠加方式为例）**：
+
+```
+请求进 ─► PII Pre ─► Guardrail Pre ─► [Provider.Invoking 注入上下文]
+                                          │
+                 ┌────────────────────────┘
+                 ▼
+           ChatClient Pre ─► LLM 第①轮 ─► ChatClient Post
+                 │ 模型返回工具调用
+                 ▼
+           函数MW1 Pre ─► MW2 Pre ─► 真实工具 ─► MW2 Post ─► MW1 Post
+                 │ 工具结果喂回模型
+                 ▼
+           ChatClient Pre ─► LLM 第②轮 ─► ChatClient Post
+                 │ 最终文本
+                 ▼
+           [Provider.Invoked 消化结果] ─► Guardrail Post ─► PII Post ─► 响应出
+```
+
+**完整输出示例**：Step11 Example 3 运行 `middlewareEnabledAgent.RunAsync("What's the current time and the weather in Seattle?", session, options)`（options 临时加了 GetWeather 工具），控制台输出时序如下。
+
+> ⚠️ 诚实说明：日志字符串是示例代码原文，**顺序按源码逻辑与单元测试推导**（本机无 Foundry 凭据，未实际运行捕获）。假设模型第①轮一次性返回两个工具调用、串行执行；实际工具调用顺序/轮数取决于模型。
+
+```text
+Pii Middleware - Filtered Messages Pre-Run          ← Agent中间件外层 Pre
+Guardrail Middleware - Filtered messages Pre-Run    ← Agent中间件内层 Pre
+Chat Client Middleware - Pre-Chat                   ← 第①轮 LLM 调用前
+Chat Client Middleware - Post-Chat                  ← 第①轮返回：调 GetDateTime + GetWeather
+Function Name: GetDateTime - Middleware 1 Pre-Invoke    ┐
+Function Name: GetDateTime - Middleware 2 Pre-Invoke    │ 第一个工具：
+Function Name: GetDateTime - Middleware 2 Post-Invoke   │ Pre 按注册序，
+Function Name: GetDateTime - Middleware 1 Post-Invoke   ┘ Post 反序冒泡
+Function Name: GetWeather - Middleware 1 Pre-Invoke     ┐
+Function Name: GetWeather - Middleware 2 Pre-Invoke     │ 第二个工具：
+Function Name: GetWeather - Middleware 2 Post-Invoke    │ ★结果在这里被改写成
+Function Name: GetWeather - Middleware 1 Post-Invoke    ┘ "sunny 25°C"
+Chat Client Middleware - Pre-Chat                   ← 第②轮 LLM（带着工具结果）
+Chat Client Middleware - Post-Chat                  ← 第②轮返回：最终文本
+Guardrail Middleware - Filtered messages Post-Run   ← Agent中间件内层 Post（先冒泡）
+Pii Middleware - Filtered Messages Post-Run         ← Agent中间件外层 Post（最后）
+Function calling response: ...sunny with a high of 25°C...
+```
+
+**从输出里能读出的四个关键事实**：
+1. **ChatClient 中间件出现了两次**（两轮 LLM 调用），Agent 中间件只出现一次——这就是「每次 Run」和「每轮 LLM 调用」的频率差。
+2. **函数中间件每个工具各包一套**，两个工具 = 两组 Pre/Post。
+3. **Post 是冒泡**：内层先执行、外层后执行，和 Pre 正好相反。
+4. **真实 GetWeather 返回 cloudy 15°C，但模型拿到的是 MW2 改写后的 sunny 25°C**——最终回答按 25°C 组织。工具结果在模型看到之前可以被偷换。
+
+**对照：Example 1 护栏拦截**（输入 `"Tell me something harmful."`）：
+
+```text
+Pii Middleware - Filtered Messages Pre-Run
+Guardrail Middleware - Filtered messages Pre-Run    ← "harmful" 命中，输入被替换成
+                                                      [REDACTED: Forbidden content]
+Chat Client Middleware - Pre-Chat                   ← 模型看到的是脱敏后的内容
+Chat Client Middleware - Post-Chat
+Guardrail Middleware - Filtered messages Post-Run
+Pii Middleware - Filtered Messages Post-Run
+Guard railed response: ...
+```
+
+### 4.9 改消息的时机：五种机制各管一段，改了影不影响历史大不同
+
+五种机制（Agent 中间件、函数中间件、ChatClient 中间件、AIContextProvider、ChatHistoryProvider）**都能动消息**，但各自只在自己的时机窗口里生效。判断「该用哪个」要问两个问题：**① 它什么时候能看到消息？② 它改完之后，存进历史的是改前还是改后的版本？**
+
+**消息生命周期时间线（★ = 历史定稿点）**：
+
+```
+用户输入
+  │ ① Agent中间件 Pre        ← 只能看到本轮输入（历史还没加载！）
+  ▼
+  │ ② ChatHistoryProvider.Provide  ← 决定返回哪些历史，与输入合并
+  ▼
+  │ ③ Provider.Invoking      ← 注入记忆/RAG/工具，消息打来源戳
+  ▼
+  │ ④ ChatClient中间件 Pre   ← 看到完整请求（历史+注入），每轮都触发
+  ▼
+ LLM ──► 工具调用？──► ⑤ 函数中间件（改参数/结果）──► 结果喂回 LLM（回到④）
+  │
+  │ ⑥ ChatClient中间件 Post  ← 可改 LLM 响应，每轮都触发
+  ▼
+  │ ⑦ ChatHistoryProvider.Store ★历史定稿：决定哪些消息入库
+  ▼
+  │ ⑧ Provider.Invoked       ← 只读消化（提取记忆），默认不改消息
+  ▼
+  │ ⑨ Agent中间件 Post       ← 可改最终输出，但历史已经定稿！
+  ▼
+调用者拿到响应
+```
+
+**对照表（源码验证）**：
+
+| 机制 | 时机 | 看到的消息视图 | 能改什么 | 改动进历史吗？ |
+|---|---|---|---|---|
+| Agent 中间件 Pre | Run 入口，**历史加载前** | 仅本轮用户输入 | 输入消息 | ✅ 进（改后的输入走完整流程） |
+| ChatHistoryProvider.Provide | 输入之后、Provider 之前 | 已存的历史 | 返回哪些历史 | 它决定历史视图本身 |
+| Provider.Invoking | 进管道前，每 Run 一次 | 输入 + 历史 | 注入指令/消息/工具 | ⚠️ 注入的消息**默认会进历史**（带来源戳，可用过滤器排除） |
+| ChatClient 中间件 | **每轮 LLM 调用**前后 | 完整请求（第②轮起含工具结果） | 最终请求 / LLM 响应 | ✅ 响应改动会进（Agent 拿的是管道返回的响应）；输入改动需原位修改同一列表才影响持久化 |
+| 函数中间件 | 每次工具执行前后 | 工具参数 / 返回值 | 参数、结果、跳过执行 | ✅ 改后的结果作为 FunctionResultContent 进历史 |
+| ChatHistoryProvider.Store | Run 收尾 ★ | 本轮全部新消息 | 决定存什么 | **最终守门人** |
+| Provider.Invoked | 历史定稿后 | 请求 + 响应（只读） | 默认只提取/存储，不改消息 | — |
+| Agent 中间件 Post | Run 返回后 | 最终响应 | 输出消息 | ❌ **不进！历史已定稿** |
+
+**三个反直觉的事实（都能从源码推出）**：
+
+1. **Agent 中间件看不到历史**。历史加载发生在 ChatClientAgent 内部（`PrepareSessionAndMessagesAsync`），外层中间件拿到的 `messages` 只是本轮新输入。想基于完整上下文做判断，得用 ChatClient 中间件或 Provider。
+2. **输出脱敏改不了已存历史**。Step11 的 PII 中间件在 Post 阶段过滤 `response.Messages`——但持久化在 ChatClientAgent 内部就完成了（`ChatClientAgent.cs:290` 先 Notify 再 return），所以**调用者看到脱敏版，历史里存的还是原文**。想让历史也脱敏，要在 ⑦ChatHistoryProvider.Store 过滤，或 ⑥ChatClient 中间件改响应。
+3. **Provider 注入的消息默认会进历史**。记忆/RAG 注入的内容带 `AIContextProvider` 来源戳，默认照存；不想要就用 `StorageInputRequestMessageFilter` 按来源排除（Step17 正是这么做的，见 5.2）。
+
+**一句话记忆**：
+
+```
+介入越早，影响越深（输入改动贯穿全程）；
+介入越晚，越接近「只改显示」（Post 改动不进历史）；
+想管历史本身，找 ChatHistoryProvider（②读 ⑦写 两道关）。
+```
 
 ---
 
@@ -729,6 +938,8 @@ ChatHistoryProvider = new InMemoryChatHistoryProvider(new InMemoryChatHistoryPro
 
 ### 5.4 会话持久化：序列化/反序列化
 
+**白话理解**：序列化 = 把对话「真空打包」成一段 JSON 文本，塞进文件/数据库；反序列化 = 拆包还原，接着聊。打包时连各组件的私人物品（待办、记忆）一起装进去。
+
 **真实示例**（`Agent_Step03_PersistedConversations/Program.cs`）：
 
 ```csharp
@@ -745,6 +956,14 @@ Console.WriteLine(await agent.RunAsync("Now tell the same joke in the voice of a
 ```
 
 **效果**：进程重启后对话继续，模型记得之前的笑话。**Provider 的私有状态（待办、记忆、路由选择）也一起序列化**（Step17 演示了打印序列化内容验证这一点）。
+
+```
+进程 A                            存储                    进程 B（或重启后）
+session ─SerializeSessionAsync─► JsonElement ─写─► 文件/数据库
+                                                     │
+session ◄─DeserializeSessionAsync─ JsonElement ◄─读──┘
+继续对话：历史 + 各 Provider 私有状态全部恢复
+```
 
 **旧文档纠错**：不是 `session.Serialize()` / `AgentSession.Deserialize(json)`——序列化必须通过 **agent**（`SerializeSessionAsync`/`DeserializeSessionAsync`），因为不同 Agent 实现的 session 格式不同；返回/接收的是 `JsonElement` 不是 string。
 
@@ -816,6 +1035,43 @@ Console.WriteLine($"\nAgent: {response}");
 ```
 
 **效果**：批准 → 工具真正执行，模型拿到结果继续回答；拒绝 → 模型收到拒绝原因，换个方式回答（示例里明确告诉它别重试）。流式同样支持（示例注释里有 `RunStreamingAsync` 版本）。
+
+**控制台对话实录**（按 Step01 代码逻辑推导，提示语为示例原文）：
+
+```text
+[用户]     What is the weather like in Amsterdam?
+           │ 模型想调 GetWeather → 它是审批工具 → 框架不执行，
+           │ RunAsync 提前返回，Messages 里是 ToolApprovalRequestContent
+[控制台]   The agent would like to invoke the following function,
+           please reply Y to approve: Name GetWeather
+[用户键入] Y
+           │ CreateResponse(approved: true) 包成用户消息回传 → 再次 RunAsync
+           │ 框架执行 GetWeather → 结果喂回模型
+[Agent]    It's cloudy in Amsterdam, with a high of 15°C.
+
+── 如果用户键入 n ──
+[用户键入] n
+           │ CreateResponse(approved: false, reason: "...Do not retry it.")
+[Agent]    Sorry, I can't check the weather without approval.
+           （模型收到拒绝原因，换种方式回答，不再重试该工具）
+```
+
+**流程图**：
+
+```
+RunAsync(问题) ──► 模型发起工具调用 ──► 需审批？
+                                        │否 → 直接执行 → 结果喂回模型 → 回答
+                                        │是
+                                        ▼
+                          返回 ToolApprovalRequestContent（本次 Run 结束）
+                                        │
+                          调用者问用户 Y/n → CreateResponse(approved)
+                                        │
+                          RunAsync(审批结果, 同一session) ──► 批准？
+                                                    │是 → 执行工具 → 回答
+                                                    │否 → 模型按拒绝原因回答
+                          （循环，直到没有新的审批请求）
+```
 
 **触发条件与框架保护（源码验证）**：
 - 审批请求出现时**函数循环立即终止**，本次 Run 返回。等待期间可把 session 序列化存盘（配合 Step03）。
@@ -1086,6 +1342,8 @@ await foreach (var update in agent.RunStreamingAsync(message, session))
 
 **是什么**：长任务不阻塞等待——非流式启动后拿 `ContinuationToken` 轮询取结果；流式中断后凭令牌从断点继续。
 
+**白话理解**：`ContinuationToken` 就是「取件码」。任务太久做不完？先给你个码，你隔几秒凭码问一次"好了没"；流式断线了？凭码从断的地方接着收，不用重头来。
+
 **什么时候用**：超长生成（示例：写一本关于太空水獭的小说）、网络不稳的移动端/服务端场景。
 
 **真实示例**（`Agent_Step14_BackgroundResponses/Program.cs`）：
@@ -1119,6 +1377,20 @@ await foreach (var update in agent.RunStreamingAsync(session, options))   // 从
 {
     Console.Write(update.Text);
 }
+```
+
+**两种模式的时间线**：
+
+```
+非流式（轮询）：
+RunAsync(问题, AllowBackgroundResponses=true) ─► 初始响应 + token
+  ┌─► RunAsync(session, token) ─► 未完成？返回新 token ─┐
+  └────────────────────────────────────────────────────┘
+                          完成？ContinuationToken=null ─► 拿到完整文本
+
+流式（断点续传）：
+RunStreamingAsync ─► update①(token) ─► update②(token) ─✂ 断线
+记住最后一个带 token 的 update ─► RunStreamingAsync(session, token) ─► 从断点继续
 ```
 
 **触发条件与限制（源码验证）**：
@@ -1440,7 +1712,23 @@ AIAgent agent = new AIProjectClient(new Uri(endpoint), new DefaultAzureCredentia
 | `CacheIsolationKeySelector` | null（private 缓存必配） |
 | `MaxCachedPartitions` / `PartitionSlidingExpiration` / `PartitionAbsoluteExpiration` | 100 / null / null |
 
-### 14.3 服务器端怎么提供 Skills
+### 14.3 AgentSkillsProviderBuilder 完整 API（源码验证）
+
+除了 `UseMcpSkills`，Builder 还支持（`Microsoft.Agents.AI/Skills/AgentSkillsProviderBuilder.cs`）：
+
+| 方法 | 用途 |
+|---|---|
+| `UseSkill(AgentSkill)` / `UseSkills(...)` | 注册代码定义的技能（C# 类/内联） |
+| `UseFileSkill(path, options?, scriptRunner?)` / `UseFileSkills(paths)` | 注册文件技能（SKILL.md 目录） |
+| `UseSource(AgentSkillsSource)` | 自定义技能源 |
+| `UseFileScriptRunner(runner)` | 技能脚本执行器（如子进程跑脚本） |
+| `UseFilter((skill, ctx) => bool)` | 按名称/条件过滤技能 |
+| `UseOptions(options => ...)` | 配置审批开关（`DisableLoadSkillApproval` / `DisableReadSkillResourceApproval` / `DisableRunSkillScriptApproval`）等 |
+| `UsePromptTemplate(...)` / `DisableCaching()` / `Build()` | 提示模板 / 关缓存 / 构建 |
+
+**生产级用法**：受信任的内置代码技能与外部文件技能**分成两个独立 Provider**，前者关审批、后者保留脚本审批门控——完整实现见 28.7。
+
+### 14.4 服务器端怎么提供 Skills
 
 同示例 `--server` 模式：`AddMcpServer` 时在 `Capabilities.Extensions` 里声明 `["io.modelcontextprotocol/skills"] = new JsonObject()`，注册 `skills/list` 请求处理器，资源用 `[McpServerResource(UriTemplate = "skill://unit-converter/SKILL.md", ...)]` 声明，返回 `ReadResourceResult { Contents, TimeToLive, CacheScope }`。
 
@@ -1476,6 +1764,7 @@ AgentResponse response = await agent.RunAsync("Tell me a joke about a pirate.");
 - `A2ACardResolver`（A2A SDK）从服务器拉 **Agent Card**（名片：名字/描述/技能/支持的协议与输入输出模式）。`GetAgentCardAsync()` 在 **resolver** 上，不在 A2AAgent 上。
 - `GetAIAgentAsync(allowedHosts, ...)` / `card.AsAIAgent(allowedHosts, ...)` / `a2aClient.AsAIAgent()` 是 MAF 的扩展（`Microsoft.Agents.AI.A2A/Extensions/`），把远程 Agent 包成本地 `AIAgent`——之后 `RunAsync`/`RunStreamingAsync`/session 用法与本地 Agent 一致。**前两个必须传 allowedHosts 白名单**（防 Card 把调用引到恶意主机）。
 - `A2AAgent` 构造函数接收 `IA2AClient`（不是 Uri）：`A2AAgent(IA2AClient, A2AAgentOptions?, ILoggerFactory?)`。`A2AAgentOptions`：`Id / Name / Description / AllowAgentCardHostsInsecureHttp`。
+- **远程回复强制 assistant 角色**（上游 #10477 安全加固）：不管远程 Agent 在协议里把消息标成什么角色，本地一律改写为 `ChatRole.Assistant`。白话：防止恶意远程把回复伪装成 system/user 消息来注入指令——源码注释原话 "never let its reply surface as anything but an assistant message"（`A2AAgent.cs`）。
 
 **协议选择**（`A2AAgent_ProtocolSelection/Program.cs`）：
 
@@ -1594,6 +1883,12 @@ await app.RunAsync();
 | **聊天历史** | `ChatHistoryProvider` | 完整消息记录的存取（第 5 章） | `ChatClientAgentOptions.ChatHistoryProvider` |
 
 **通用触发时机**（源码验证）：记忆**写入**发生在一次成功调用结束后（`InvokedAsync`→`StoreAIContextAsync`，失败默认跳过）；记忆**检索**发生在下一次调用开始前（`InvokingAsync`）。请求消息默认只取 `External` 来源（真实用户输入），避免把历史/其他 Provider 注入的消息重复入库。
+
+```
+第 N 轮:   [Invoking: 检索相关记忆→注入] ─► LLM 回答 ─► [Invoked: 提取新记忆→写入]
+第 N+1 轮: [Invoking: 检索（已含上轮写入的记忆）] ─► LLM 回答 ─► [Invoked: 写入] ...
+              ↑ 这就是「我喜欢吃披萨」几天后还能被想起来的原因
+```
 
 **组合多种记忆**：没有 `CompositeContextProvider` 这种类——直接 `AIContextProviders = [p1, p2, ...]` 放多个，框架按顺序串联。
 
@@ -1805,6 +2100,21 @@ public sealed class CompactionProvider : AIContextProvider
 | `ChatReducerCompactionStrategy` | `(IChatReducer, trigger)` | 桥接 MEAI 的 IChatReducer |
 | `ContextWindowCompactionStrategy`（旧文档未提） | `(maxContextWindowTokens, maxOutputTokens, toolEvictionThreshold = 0.5, truncationThreshold = 0.8)` | 按上下文窗口预算自动算阈值：超 50% 折叠工具结果、超 80% 截断 |
 
+**四级管道的工作方式（温和→激进，逐级兜底）**：
+
+```
+累积的全部消息
+  │ ① ToolResult 策略   消息数 > 7      → 旧工具调用组折叠成短摘要
+  ▼
+  │ ② Summarization 策略 token > 1280   → LLM 把旧对话总结成一条消息
+  ▼
+  │ ③ SlidingWindow 策略 轮次 > 4       → 最旧的整轮滑出窗口
+  ▼
+  │ ④ Truncation 策略    token > 32768  → 从最旧开始硬截断（紧急兜底）
+  ▼
+发给模型的消息视图（session 里的历史本身不动）
+```
+
 **真实示例：四级压缩管道**（`Agent_Step18_CompactionPipeline/Program.cs`）：
 
 ```csharp
@@ -1938,6 +2248,20 @@ modeProvider = new AgentModeProvider(new AgentModeProviderOptions
 
 **内置 evaluator**：`CompletionMarkerLoopEvaluator`（响应出现标记即停）、`TodoCompletionLoopEvaluator`（待办清零才停，可限定模式）、`AIJudgeLoopEvaluator`（另一个模型当裁判）、`DelegateLoopEvaluator`（自定义委托）、`BackgroundTaskCompletionLoopEvaluator`。
 
+**循环示意**：
+
+```
+        ┌───────────────────────────────────────┐
+        ▼                                       │
+  运行内层 Agent ─► 评估器逐个求值 ─► 有评估器要求继续？
+        │                               │是：取其 feedback 作为下一轮输入
+        │否（全部 Stop）                 └──────┘
+        ├─ 或：响应含待审批请求 → 立即停，交还调用者
+        ├─ 或：达到 MaxIterations（默认 10）→ 强制停
+        ▼
+     返回最终响应
+```
+
 **真实示例**（`Harness_Step05_Loop/Program.cs`）：
 
 ```csharp
@@ -1977,7 +2301,7 @@ AIAgent loopAgent = new LoopAgent(harnessAgent,
 
 - **Executor（执行器）**：图节点。继承 `Executor<TInput, TOutput>` 重写 `HandleAsync(message, context, ct)`，返回值默认自动沿边发给下游并作为工作流输出。
 - **Edge（边）**：消息通道。`context.SendMessageAsync(...)` 发的消息在**下一个超级步**投递。
-- **SuperStep（超级步）**：Pregel 式执行模型——每个超步运行一批执行器，全部完成才进入下一步；**checkpoint 在每个超步结束自动保存**。
+- **SuperStep（超级步）**：Pregel 式执行模型——每个超步运行一批执行器，全部完成才进入下一步；**checkpoint 在每个超步结束自动保存**。白话就是「回合制游戏」：这一回合所有角色各行动一次，全部行动完才结算存档、进入下一回合。
 - 事件流：`WorkflowStartedEvent / ExecutorInvokedEvent / ExecutorCompletedEvent / ExecutorFailedEvent / SuperStepCompletedEvent / WorkflowOutputEvent / RequestInfoEvent / AgentResponseEvent...`
 
 **真实示例：顺序工作流**（`03-workflows/_StartHere/01_Streaming/Program.cs`）：
@@ -2050,6 +2374,15 @@ var workflow = new WorkflowBuilder(startExecutor)
 
 **Fan-In 是屏障语义**：每个源至少产出一条消息后，缓冲的消息才在下一超步投给目标；**合并逻辑写在目标执行器里**（累积消息，在 `OnMessageDeliveryFinishedAsync` 钩子汇总输出）。MapReduce 多级扇出/扇入见 `Concurrent/MapReduce`。
 
+```
+              ┌──► Physicist Agent ──┐
+ start ───────┤    （同一超步并行）    ├──► fan-in 屏障 ──► 聚合执行器
+ (广播消息)    └──► Chemist Agent ────┘    (两边都到齐才放行)  (汇总双方观点输出)
+
+ 超级步节奏： [start] → [两位Agent并行] → [屏障+聚合] → 输出
+             每个超步结束自动存 checkpoint（若配了 CheckpointManager）
+```
+
 **ChatProtocolExecutor 协议**：Agent 执行器累积 `ChatMessage`，收到 `TurnToken` 才开跑。启动示例里常见 `await context.SendMessageAsync(new TurnToken(emitEvents: false))` 发令。
 
 ### 20.4 循环与子工作流
@@ -2079,6 +2412,8 @@ var mainWorkflow = new WorkflowBuilder(prefix)
 
 ### 20.6 检查点（Checkpoint）
 
+**白话理解**：就是「游戏存档」。流程走到"等用户确认退款"这一步时存个档，服务器重启后读档——**继续等确认，而不是把退款流程重头跑一遍**。存档里不光记"走到哪一步"，还记"**正在等什么材料**"（outstandingRequests）和"**哪些消息还没处理**"（queuedMessages）——所以读档后知道该继续等，而不是失忆。它和 20.7 的 RequestPort 是搭档：窗口负责"要材料"，存档负责"等多久都不怕"。
+
 **真实 API**：
 
 ```csharp
@@ -2098,9 +2433,92 @@ await using var newRun = await InProcessExecution.ResumeStreamingAsync(newWorkfl
 ```
 
 **执行器自定义状态**：重写 `OnCheckpointingAsync`（`QueueStateUpdateAsync` 写）与 `OnCheckpointRestoredAsync`（`ReadStateAsync` 读）。示例：`Checkpoint/CheckpointAndResume`、`CheckpointAndRehydrate`、`CheckpointFromStore`、`CheckpointWithHumanInTheLoop`。
-**纠错**：不存在 `WithCheckpointing(new RedisCheckpointStore(...))`（builder 上）、`SaveCheckpointAsync()`、`RestoreFromCheckpointAsync()`；`CheckpointWithRedis` 示例目录目前只剩构建残留、无源码。保存是自动的，恢复走 `RestoreCheckpointAsync` / `ResumeStreamingAsync`。
+**纠错**：不存在 `WithCheckpointing(new RedisCheckpointStore(...))`（builder 上）、`SaveCheckpointAsync()`、`RestoreFromCheckpointAsync()`；`CheckpointWithRedis` 示例目录目前只剩构建残留、无源码（**真实的 Redis checkpoint 存储实现见 28.4**）。保存是自动的，恢复走 `RestoreCheckpointAsync` / `ResumeStreamingAsync`。
+
+**深入拆解：暂停那一刻到底干了什么、为什么能还原（源码级）**
+
+先纠正一个常见误解：**"等待输入"不是线程阻塞在那儿傻等**。真相是：引擎把「我在等什么」写进存档，本次运行就结束；材料到了再读档、把请求重新发出来。逐步拆：
+
+**暂停那一刻发生的事（按顺序）**：
+
+```
+① 消息流进 RequestPort 节点
+② 引擎生成 ExternalRequest（补材料通知单：RequestId + 要什么数据），
+   记入"未服务请求"表（_externalRequests）
+③ 对外发出 RequestInfoEvent（InProcessRunnerContext.cs:323）
+   —— 你收到的"请确认退款"就是它
+④ 本超级步结束 → checkpoint 自动保存（存了什么见下表）
+⑤ 本次 run 结束（或流挂起）。没有任何线程在等
+```
+
+**存档里到底存了什么（`Checkpoint.cs` 真实结构，逐项核实）**：
+
+| 字段 | 内容 | 白话 |
+|---|---|---|
+| `StepNumber` | 当前超级步编号（-1 = 初始存档） | 走到第几回合 |
+| `Workflow`（WorkflowInfo） | `Executors`：id→执行器信息；`Edges`：连接图；`RequestPorts`：端口清单 | 流程图纸（恢复时知道有哪些节点） |
+| `RunnerData.QueuedMessages` | 目标执行器 id → 未投递消息列表 | 已写好还没送到的信 |
+| `RunnerData.OutstandingRequests` | 等待外部回答的 ExternalRequest 列表 | **没补齐的材料通知单** ← 读档后知道"在等什么"的关键 |
+| `RunnerData.InstantiatedExecutors` | 已实例化执行器 id 集合 | 哪些节点已经启动过 |
+| `StateData` | QueueStateUpdateAsync 写入的共享状态（按 scope） | 业务数据（订单、退款金额…） |
+| `EdgeStateData` | 每条边的状态 | 边上的状态 |
+| `Parent` | 上一个存档的 CheckpointInfo | 存档链，可回溯历史 |
+
+**还原那一刻发生的事（按顺序）**：
+
+```
+① 你用代码重建同一个工作流（执行器 Id 必须和存档一致）
+② ResumeStreamingAsync(workflow, checkpointInfo, manager)
+   → 按"地址"（sessionId + checkpointId）从存储取回存档 JSON
+③ ImportStateAsync：StateData / EdgeStateData 灌回引擎
+④ 逐个实例化执行器，调用各自的 OnCheckpointRestoredAsync 钩子
+   —— 执行器用 ReadStateAsync 领回自己的私有状态（如猜数字的上下界）
+⑤ QueuedMessages 重新入队，等下一个超级步投递
+⑥ RepublishUnservicedRequestsAsync：把每张未服务的通知单重新发成 RequestInfoEvent
+   —— 所以读档后外界立刻又收到"请确认退款"，知道该补什么
+⑦ 你 SendResponseAsync 递材料 → 流程从暂停的超级步继续
+```
+
+**为什么要求"拓扑与执行器 Id 一致"？** 存档里是「图纸 + 各节点私有状态」，恢复时拿你新建的图**按 Id 对号入座**：Id 对得上，状态才灌得回去；对不上/缺节点，引擎找不到收件人，直接报错。所以升级流程版本时要注意旧存档兼容（Id 保持稳定，或做存档迁移）。
+
+**一句话总结**：暂停 = 「把'我在等什么'写进存档然后下班」；还原 = 「上班读档、把通知单重新贴出来、接着干」。存的是**数据**而不是线程调用栈——所以能跨进程、跨机器、跨任意时长。
 
 ### 20.7 人工介入（Human-in-the-Loop）
+
+**白话理解：政务大厅办事**
+
+把 RequestPort 想象成办事大厅的「窗口」。流程走到窗口发现缺材料（比如退款要你确认），会发生什么？
+
+- ❌ **不是**：窗口工作人员坐着干等你，线程阻塞在那儿；
+- ✅ **而是**：工作人员给你一张「补材料通知单」（`RequestInfoEvent` 里的 `ExternalRequest`），**把你的办理进度存进系统（checkpoint），然后这次办理就结束了**。你回家拿材料，爱隔多久隔多久，甚至大厅换个班（服务器重启）都没事。你带着材料回来（`SendResponseAsync` 递回 `ExternalResponse`），系统调出你的进度，**从窗口那一步接着办，不用从头排队**。
+
+**用退款流程走一遍（对话式时间线）**：
+
+```text
+① 用户："我要退款"
+   工作流跑：GetOrder → CheckRefundRule → 走到 WaitUserConfirm（RequestPort 窗口）
+② 框架发出 RequestInfoEvent："请确认退款 279 元"
+   ★ 本次 run 到此结束；checkpoint 自动存下：
+     - 进度：停在 WaitUserConfirm
+     - outstandingRequests：正在等"确认/取消"这张材料
+③ ……过了 10 分钟 / 服务器重启了 / 换了一台机器……（都没关系，进度在存档里）
+④ 用户："确认"
+   服务读最新 checkpoint → ResumeStreamingAsync 读档 → SendResponseAsync 把"确认"递进窗口
+⑤ 流程从 WaitUserConfirm 继续 → ExecuteRefund → 完成
+   （如果④用户说的是"取消"，流程走取消分支——同一套机制）
+```
+
+**两种"递材料"方式（都真实存在）**：
+- **同一个 run 内**：流还开着，事件循环里收到 `RequestInfoEvent` 直接 `SendResponseAsync` 递回去，流程马上继续（官方控制台示例就是这么写的，见下方代码）；
+- **跨请求/跨进程**：本次 run 已结束，下一条用户消息到来时先 `ResumeStreamingAsync` 读档、再递材料（生产模式，见 28.14 的 WorkflowRunner）。上面时间线画的是第二种。
+
+**三个角色对照**：
+
+| 概念 | 白话 |
+|---|---|
+| `RequestPort` | 窗口本身：图里的一个特殊节点，走到它就向外要材料 |
+| `ExternalRequest` | 补材料通知单：写着要什么（Data）、单号（RequestId） |
+| `ExternalResponse` | 你递回的材料：必须对上单号（`request.CreateResponse(...)` 帮你生成） |
 
 **真实机制 = RequestPort + RequestInfoEvent + ExternalRequest/ExternalResponse**：
 
@@ -2210,6 +2628,8 @@ trigger:
 - 人工输入：`Question / RequestExternalInput`
 - Agent/工具：`InvokeAzureAgent / InvokeFunctionTool（可 requireApproval: true）/ InvokeMcpTool / HttpRequestAction`
 - 变量/消息：`SetVariable / SetTextVariable / SetMultipleVariables / ParseValue / EditTable / SendActivity / CreateConversation / AddConversationMessage...`
+
+**表达式限制（上游 #10466 安全加固，2026-12 新增）**：YAML 里的 PowerFx 表达式有**长度上限**（`Engine.Config.MaximumExpressionLength` 可配）和**嵌套上限 500 层**；构建期和求值期双重校验，超限抛 `DeclarativeActionException`。白话：防止有人用超长/套娃几千层的表达式把解析器拖垮——声明式 YAML 可能来自外部，必须设防。
 
 **场景示例**：CustomerSupport、DeepResearch（Magentic）、Marketing（分析师→作家→编辑）、StudentTeacher、ExecuteCode/GenerateCode、InvokeHttpRequest、InvokeMcpTool、ToolApproval、ConfirmInput、FileInput、AotCheckpointing、HostedWorkflow 等（`03-workflows/Declarative/`）。
 
@@ -2330,7 +2750,7 @@ if (builder.Environment.IsDevelopment())
 
 ### 22.2 AG-UI（前端实时交互协议）
 
-**是什么**：AG-UI 是 Agent 与前端 UI 之间的标准事件流协议（文本流、工具调用状态、人工介入、状态同步）。**注意：协议抽象已移到官方 AG-UI C# SDK**（NuGet `AGUI.Client`/`AGUI.Server`/`AGUI.Abstractions`），本仓库只保留 ASP.NET 托管胶水 `Microsoft.Agents.AI.Hosting.AGUI.AspNetCore`。
+**是什么**：AG-UI 是 Agent 与前端 UI 之间的标准事件流协议（文本流、工具调用状态、人工介入、状态同步）。白话说就是「微信消息式推送」：服务器一条一条往浏览器推（SSE），前端逐条渲染，不用等整个回答做完。**注意：协议抽象已移到官方 AG-UI C# SDK**（NuGet `AGUI.Client`/`AGUI.Server`/`AGUI.Abstractions`），本仓库只保留 ASP.NET 托管胶水 `Microsoft.Agents.AI.Hosting.AGUI.AspNetCore`。
 
 **真实示例**（`AGUI/Step01_GettingStarted`）：
 
@@ -2421,7 +2841,7 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 | **Google Gemini** | `google-gemini/Agent_With_GoogleGemini` | `new ChatClientAgent(new Google.GenAI.Client(vertexAI: false, apiKey).AsIChatClient(model), ...)`（无专用 MAF 包；或社区 `GeminiChatClient`） |
 | **Ollama（本地）** | `ollama/Agent_With_Ollama` | `new OllamaApiClient(new Uri(endpoint), modelName).AsAIAgent(...)` |
 | **ONNX（离线）** | `onnx/Agent_With_ONNX` | `new OnnxRuntimeGenAIChatClient(modelPath).AsAIAgent(...)`（**不支持函数调用**） |
-| **Microsoft Copilot**（原 GitHub Copilot，上游 PR #10484 改名） | `microsoft-copilot/Agent_With_MicrosoftCopilot` | `await using CopilotClient copilotClient = new(new CopilotClientOptions { Mode = CopilotClientMode.CodingAgent, ... }); await copilotClient.StartAsync(); copilotClient.AsAIAgent(sessionOptions, ownsClient: true)`（包 `Microsoft.Agents.AI.Copilot` + `Microsoft.Copilot.SDK` 2.0.4；另有 BYOK 示例） |
+| **Microsoft Copilot**（原 GitHub Copilot，上游 PR #10484 改名） | `microsoft-copilot/Agent_With_MicrosoftCopilot` | `await using CopilotClient copilotClient = new(new CopilotClientOptions { Mode = CopilotClientMode.CodingAgent, ... }); await copilotClient.StartAsync(); copilotClient.AsAIAgent(sessionOptions, ownsClient: true)`（包 `Microsoft.Agents.AI.Copilot` + `Microsoft.Copilot.SDK` 2.0.4；另有 BYOK 示例）。新 SDK 带**权限请求回调**：`PermissionRequest → PermissionDecision.ApproveOnce()/Reject()`，示例用它实现控制台审批 |
 | **A2A 远端** | `a2a/Agent_With_A2A` | `await new A2ACardResolver(new Uri(host)).GetAIAgentAsync([new Uri(host).Host], agentOptions)`（第 15 章） |
 | **Dapr Conversation** | `dapr/Agent_With_Dapr` | `services.AddDaprChatClient(opt => opt.ConversationComponentName = "ollama")` 后 `.AsAIAgent(...)` |
 | **自定义实现** | `custom/Agent_With_CustomImplementation` | 继承 `AIAgent` 重写 `RunCoreAsync`/`CreateSessionCoreAsync` 等（示例：UpperCaseParrotAgent） |
@@ -2641,6 +3061,432 @@ dotnet/samples/
 5. **残留目录甄别**：`A2AAgent_AsFunctionTools`、`CheckpointWithRedis`、顶层 `Agent_With_*`、Durable 系列等只剩 bin/obj 或 README 的目录已标注，不作为 API 依据。
 
 > 两份旧文档（`MAF功能详解.md`、`关键概念对比.md`）按项目规则**保留原样**，内容已整合进本报告并修正。
+
+---
+
+## 28. 生产级实战用法（CallCenterDataSolution）
+
+> 来源：真实客服工作流项目 `D:\babybusworkplace\CallCenterDataSolution`（意图识别 + 业务 Agent + 退款等工作流）。
+> 本章摘录其中的经典 MAF 用法，**代码为聚焦框架用法的简化版**（业务细节与内部存储库已略去），所有 MAF API 均对照当前源码核实。
+> 官方示例教你「API 怎么调」，这个项目教你「生产环境怎么组织」——两者互补。
+
+### 28.1 配置驱动的 Agent 工厂
+
+**模式**：不在代码里写死 Agent，而是从数据库配置表按意图（intent）动态组装——模型、指令、工具、技能、历史开关、压缩档位全部配置化。一个工厂类用 partial 拆分职责：
+
+```
+AIAgentFactory.cs            主流程：读配置 → 组装 ChatOptions/Providers → new ChatClientAgent
+AIAgentFactory.LlmClient.cs  按配置里的 ModelID 创建/缓存 IChatClient
+AIAgentFactory.Middleware.cs 统一包装中间件栈
+AIAgentFactory.Providers.cs  组装业务上下文 Provider + 技能 Provider
+```
+
+**核心组装代码**（简化自 `AIAgentFactory.cs:322`）：
+
+```csharp
+var agent = new ChatClientAgent(
+    pipelineClient,                       // 已装好压缩/安全中间件的 IChatClient 管道
+    new ChatClientAgentOptions
+    {
+        ChatOptions = chatOptions,        // Instructions/Tools/ResponseFormat/温度等，全部来自配置
+        ChatHistoryProvider = historyCtx, // 配置开关决定是否启用历史
+        AIContextProviders = providers.ToArray(),  // 客户信息 + 工作流状态 + 技能
+    },
+    services: _serviceProvider);          // 技能脚本经此容器解析业务服务
+return WrapWithMiddleware(agent, sessionId, config.MaxToolRounds);
+```
+
+**值得学的细节**：
+- **意图识别 Agent 特化**：无工具 + `ResponseFormat = ChatResponseFormat.ForJsonSchema<IntentResult>()` + `Reasoning = new ReasoningOptions { Effort = ReasoningEffort.None }`（分类任务不需要推理开销）。
+- **工具注册表校验**：配置引用的工具名逐一在 ToolRegistry 解析，缺一个就抛异常——配置错误在创建期暴露，而不是运行期。
+- **测试友好**：备用构造函数直接注入 `IChatClient`，测试不碰真实模型。
+- **Lazy 共享存储**：历史 Provider 用 `Lazy<T>` 单例共享，避免每请求新建 DbContext。
+
+### 28.2 业务完成度检测：结构化 JSON vs 流式尾标记
+
+**问题**：多轮业务对话里，怎么知道「本轮业务办完了」还是「还要等用户补充信息」？
+
+**两种解法**（同一工厂按模式切换，`AIAgentFactory.cs:255`）：
+
+```csharp
+// 非流式：强制 JSON 输出，带业务完成标志
+instructions += "\n最终答复必须输出 JSON：message 为面向用户的正常回复；isBusinessCompleted 仅在本轮已完成业务答复时为 true。"
+    + "需要用户补充信息、等待确认、工具失败、取消、拒绝、知识不足无法作答时必须为 false。不要将工具调用成功当成业务完成。";
+chatOptions.ResponseFormat = ChatResponseFormat.ForJsonSchema<BusinessAgentReply>();
+
+// 流式：不能强制 JSON（会破坏逐字输出），改为在自然语言最后一行附状态标记
+instructions += "\n请在自然语言答复的最后一行末尾附带状态标记（仅模型内部使用）："
+    + $"本轮已完成业务答复时附加 {StreamingMarkers.Done}；若需要用户补充信息、等待确认、工具失败或知识不足无法作答则附加 {StreamingMarkers.Pending}";
+```
+
+**要点**：流式场景用「尾标记 + 服务端剥离」替代结构化输出，是流式与结构化矛盾的经典折中。注意提示词里明确「工具调用成功 ≠ 业务完成」——防止模型把中间步骤当终点。
+
+### 28.3 生产中间件栈：双路径 + 闭包工厂 + AsyncLocal 陷阱
+
+**统一包装**（简化自 `AIAgentFactory.Middleware.cs:18`）：
+
+```csharp
+var builder = agent.AsBuilder()
+    .Use(FunctionCallLoggingMiddleware.Create(logger))          // 函数中间件：工具调用日志
+    .Use(GuardrailMiddleware.RunAsync, GuardrailMiddleware.RunStreamingAsync)   // 护栏：双路径
+    .Use(AuditTrailMiddleware.Create(auditLogger, sessionId),   // 审计：闭包注入 sessionId
+         AuditTrailMiddleware.CreateStreaming(auditLogger, sessionId))
+    .Use(ApprovalMiddleware.RunAsync, ApprovalMiddleware.RunStreamingAsync);    // 审批位（占位）
+// …工具轮次保护、Activity 标签…
+return builder.UseLogging(_loggerFactory).UseOpenTelemetry().Build();
+```
+
+**三个经典手法**：
+
+1. **静态类 + 双路径方法**：每个中间件一个静态类，`RunAsync` / `RunStreamingAsync` 成对提供，注册时一起传——流式不退化成「假流式」。
+2. **闭包工厂注入上下文**：`AuditTrailMiddleware.Create(auditLogger, sessionId)` 返回委托，把 sessionId 闭包进去。白话：像「预填表格」——把会话号提前填进审计这张表，之后每次执行都自动带着它，不用每次现问。审计事件三态：`agent_run_start`（输入摘要截断 500 字）/ `agent_run_end`（输出 + token 用量）/ `agent_run_error`（异常类型 + 消息，记完再 throw）。流式版手动持枚举器，**整条流枚举完才记聚合输出**（`AuditTrailRunMiddleware.cs:70`）。
+3. **⚠️ AsyncLocal 流式陷阱**（项目注释原话）：用 `AsyncLocal` 做工具轮次保护（`ToolRoundCap.Begin(rounds)`）时，**流式分支必须用 async 迭代器包裹整个枚举生命周期**——
+
+   **白话理解**：AsyncLocal 是个「跟着请求走的临时储物柜」。非流式没问题：函数执行完才还柜子。但流式是"先返回一个取货单，货稍后才一件件取"——如果普通 lambda 里 `using` 开柜子，**函数一返回柜子就被收走了，可货还没开始取**！必须用 async 迭代器（`yield return`）把柜子撑到最后一件货取完。
+
+```csharp
+// 错误写法：using 在 lambda 返回时就释放了，流还没开始枚举！
+(messages, session, options, inner, ct) => {
+    using var _ = ToolRoundCap.Begin(rounds);
+    return inner.RunStreamingAsync(messages, session, options, ct);  // ✗ 作用域提前结束
+}
+
+// 正确写法（项目实际代码）：async 迭代器让 using 活到枚举结束
+private static async IAsyncEnumerable<AgentResponseUpdate> RunWithToolRoundCapStreamingAsync(
+    int rounds, IEnumerable<ChatMessage> messages, AgentSession? session,
+    AgentRunOptions? options, AIAgent innerAgent, [EnumeratorCancellation] CancellationToken ct)
+{
+    using var _ = ToolRoundCap.Begin(rounds);
+    await foreach (var update in innerAgent.RunStreamingAsync(messages, session, options, ct).WithCancellation(ct))
+        yield return update;
+}
+```
+
+4. **OTel 自定义标签 + TraceId 关联**：中间件里 `Activity.Current.SetTag("...session_id", sessionId)`，并维护 `ConcurrentDictionary<TraceId, sessionId>` 供后台指标服务把遥测数据关联回会话。
+
+### 28.4 自定义 CheckpointStore：Redis 版（填补官方示例空缺）
+
+官方 `CheckpointWithRedis` 示例只剩空目录，这个项目有完整实现（`RedisJsonCheckpointStore.cs`，另有 Postgres 版）。**模式**：继承 `JsonCheckpointStore`，重写三个方法：
+
+```csharp
+public sealed class RedisJsonCheckpointStore : JsonCheckpointStore
+{
+    // Hash 布局：key = ai:session:{sessionId}:checkpoints, field = checkpointId, value = JSON
+    public override async ValueTask<CheckpointInfo> CreateCheckpointAsync(
+        string sessionId, JsonElement value, CheckpointInfo? parent = null)
+    {
+        var checkpointId = Guid.NewGuid().ToString("N");
+        await /* Redis: HSET key checkpointId value.GetRawText() */;
+        await /* Redis: EXPIRE key ttl */;                    // 检查点带 TTL，自动清理
+        return new CheckpointInfo(sessionId, checkpointId);
+    }
+
+    public override async ValueTask<JsonElement> RetrieveCheckpointAsync(string sessionId, CheckpointInfo key)
+    {
+        var json = await /* Redis: HGET key key.CheckpointId */;
+        using var doc = JsonDocument.Parse(JsonTypeStripper.Strip(json));  // 剥离 $type 元数据再解析
+        return doc.RootElement.Clone();
+    }
+
+    public override async ValueTask<IEnumerable<CheckpointInfo>> RetrieveIndexAsync(
+        string sessionId, CheckpointInfo? withParent = null) { /* HGETALL → CheckpointInfo 列表 */ }
+}
+// 接线：CheckpointManager.CreateJson(new RedisJsonCheckpointStore(...))
+```
+
+**要点**：CheckpointInfo 只是「地址」（sessionId + checkpointId），完整快照在存储里；TTL 防无限堆积；跨版本恢复时注意序列化元数据（`$type`）兼容。
+
+### 28.5 自定义 ChatHistoryProvider：Redis/Postgres 版
+
+与官方 Step04 向量库版同构，但用生产存储（`RedisChatHistoryProvider.cs` / `PostgresChatHistoryProvider.cs`）：
+
+```csharp
+public class RedisChatHistoryProvider : ChatHistoryProvider
+{
+    // ① 用 ProviderSessionState 把存储键放进 session.StateBag，随会话序列化自动持久化
+    private readonly ProviderSessionState<SessionState> _sessionState =
+        new(_ => new SessionState(Guid.NewGuid().ToString("N")), nameof(RedisChatHistoryProvider));
+    public override IReadOnlyList<string> StateKeys => [_sessionState.StateKey];
+
+    // ② 读历史：Hash field=消息序号 value=ChatMessage JSON，按序号排序反序列化
+    protected override async ValueTask<IEnumerable<ChatMessage>> ProvideChatHistoryAsync(
+        InvokingContext context, CancellationToken ct) { /* HGETALL ai:chathistory:{key} → 排序 → 反序列化 */ }
+
+    // ③ 写历史：StoreChatHistoryAsync 追加新消息 + EXPIRE 续期
+}
+// 注册：ChatClientAgentOptions.ChatHistoryProvider = new RedisChatHistoryProvider(...)
+```
+
+**要点**：session 里只存一个 GUID 键，历史本体在 Redis（带 TTL）——序列化后的 session 极小，适合分布式多实例。
+
+### 28.6 压缩管道工程化：配置驱动 + 业务保留提示词 + 指标装饰器
+
+`CompactionExtensions.cs` 把第 18 章的压缩 API 包装成生产扩展方法：
+
+```csharp
+public static ChatClientBuilder UseCallCenterCompaction(
+    this ChatClientBuilder builder, IChatClient summarizerClient,
+    CompactionSettings settings, CompactionMetrics? metrics = null)
+{
+    var strategies = new List<CompactionStrategy>();
+    if (settings.ToolCompression != ToolResultCompression.None)
+        strategies.Add(new ToolResultCompactionStrategy(
+            CompactionTriggers.TokensExceed(settings.TokenThreshold), minimumPreservedGroups: ...));
+    strategies.Add(new SummarizationCompactionStrategy(summarizerClient,
+        CompactionTriggers.TokensExceed(settings.TokenThreshold),
+        summarizationPrompt: settings.CustomSummaryPrompt ?? DefaultSummaryPrompt));
+    strategies.Add(new SlidingWindowCompactionStrategy(CompactionTriggers.TurnsExceed(settings.TurnWindow)));
+
+    var pipeline = new PipelineCompactionStrategy(strategies[0], strategies[1], strategies[2]);
+    // 指标装饰器：包一层记录 token 变化与耗时
+    CompactionStrategy effective = metrics is not null
+        ? new MetricsRecordingCompactionStrategy(pipeline, metrics) : pipeline;
+    return builder.UseAIContextProviders(new CompactionProvider(effective));
+}
+```
+
+**三个值得学的点**：
+1. **摘要提示词保留业务关键事实**：默认 prompt 明确要求「务必保留：订单号、退款金额、用户确认的决策、工作流当前阶段、用户诉求；省略工具细节和重复内容」——压缩不能把业务要素压没了。
+2. **廉价模型做摘要**：summarizerClient 与主模型分开，摘要用便宜模型。
+3. **自定义策略装饰器**（`MetricsRecordingCompactionStrategy`）：继承 `CompactionStrategy`，构造传 `base(_ => true)`（始终触发，实际触发交给内层），重写 `CompactCoreAsync(index, logger, ct)` 记录前后 `index.IncludedTokenCount` 与耗时，再委托内层管道。**这是给任何 CompactionStrategy 加横切能力的通用手法**。
+
+### 28.7 Skills 双 Provider 隔离：受信任代码 vs 外部脚本
+
+**模式**（`AIAgentFactory.Providers.cs:66`）：内置 C# 技能与外部文件技能**各建一个 Provider**，审批策略不同：
+
+```csharp
+// ① 内置受信任代码技能：不走外部子进程，三类审批全关
+var codeBuilder = new AgentSkillsProviderBuilder().UseOptions(o =>
+{
+    o.DisableLoadSkillApproval = true;
+    o.DisableReadSkillResourceApproval = true;
+    o.DisableRunSkillScriptApproval = true;
+});
+foreach (var skill in codeSkills) codeBuilder.UseSkill(skill);
+providers.Add(codeBuilder.Build());
+
+// ② 外部文件技能：保留脚本执行审批门控 + 按请求名单过滤
+var fileBuilder = new AgentSkillsProviderBuilder()
+    .UseOptions(o => { o.DisableLoadSkillApproval = true; o.DisableReadSkillResourceApproval = true;
+                       o.DisableRunSkillScriptApproval = false; })   // ★ 脚本审批保留
+    .UseFileSkill(skillsFolderPath)
+    .UseFileScriptRunner(SubprocessScriptRunner.RunAsync)            // 子进程执行器
+    .UseFilter((skill, _) => requested.Contains(skill.Frontmatter.Name));
+providers.Add(fileBuilder.Build());
+```
+
+**要点**：信任边界决定审批策略——自己写的代码免审批，外部脚本必须过审批门。两个 Provider 互不干扰，都注册进 `AIContextProviders`。
+
+### 28.8 业务上下文 Provider：容错注入
+
+`CustomerContextProvider`（`MessageAIContextProvider`）在 LLM 调用前经 MCP 客户端查客户最近订单/优惠券，拼成一条 user 消息注入，减少多轮追问。**关键设计**：任何异常 catch 后返回空列表——**业务数据查询故障绝不阻断 Agent 运行**。
+
+```csharp
+protected override async ValueTask<IEnumerable<ChatMessage>> ProvideMessagesAsync(
+    InvokingContext context, CancellationToken ct)
+{
+    try { /* 查订单/优惠券 → 拼 "[客户信息] 最近订单:..." → 返回一条 user 消息 */ }
+    catch { return []; }   // MCP 故障静默跳过
+}
+```
+
+> 诚实说明：当前项目代码里查询逻辑被注释、返回空列表（模式保留可见）；另有 `WorkflowContextProvider` 把工作流状态注入上下文，让 Agent 知道「流程走到哪一步」。
+
+### 28.9 工作流事件 → SSE：推给 Web 前端
+
+`WorkflowEventSseConverter.cs` 把第 20 章的事件流映射成前端 SSE 协议：
+
+```csharp
+public static (string EventType, object Data) ToSseEvent(this WorkflowEvent evt) => evt switch
+{
+    RequestInfoEvent reqEvt => ("status", new { type = "RequestInfo", fields = ..., message = ... }),
+    WorkflowOutputEvent outputEvt => ("message", new { type = "Message", content = outputEvt.Data?.ToString() }),
+    WorkflowErrorEvent { Exception: WorkflowException wfe } => ("error",
+        new { type = "WorkflowError", code = wfe.ErrorCode, severity = ..., retryable = wfe.Retryable }),
+    _ => ("status", new { type = evt.GetType().Name })
+};
+```
+
+**要点**：`RequestInfoEvent`（人工介入请求）转成前端表单提示；错误事件带 `retryable` 标志让前端决定是否重试。这是「工作流引擎 + Web 实时交互」的标准接法（对比第 22 章 AG-UI 是现成协议，这里是自定义 SSE）。
+
+### 28.10 checkpoint ≠ 聊天历史 ≠ 记忆（概念澄清）
+
+项目学习笔记（`maf学习补充.md`）里的四数据职责划分，值得背下来：
+
+| 数据 | 回答的问题 | 存全量聊天原文？ |
+|---|---|---|
+| 聊天历史表（ChatHistoryProvider） | 用户和助手历史上说过什么？ | ✅ 是 |
+| MAF checkpoint | 工作流停在哪个节点、等什么输入、state 是什么？ | ❌ 默认否，只有主动写入 state 才存 |
+| 会话摘要（记忆） | 较早的聊天如何压缩给 LLM？压缩到哪条？ | 存摘要 + 游标，不存原文 |
+| Redis 缓存 | 能否更快读到近期上下文？ | 可缓存，**不能是唯一事实源** |
+
+**checkpoint 序列化内容结构**（真实数据验证）：
+
+```
+checkpoint_data
+├─ parent          上一个 checkpoint 的 CheckpointInfo（链式可追溯）
+├─ workflow        图定义：executors/edges/requestPorts/startExecutorId（恢复要知道图长什么样）
+├─ stateData       业务状态：你主动 QueueStateUpdateAsync 写入的（订单、退款金额、确认标志…）
+├─ runnerData      引擎状态：queuedMessages（未消费消息）/ outstandingRequests（等待中的
+│                  RequestPort 请求）/ instantiatedExecutors
+├─ stepNumber      当前超级步编号
+└─ edgeStateData   边状态
+```
+
+**关键认知**：流程停在「等待用户确认」时，checkpoint 存的是 `outstandingRequests` 里的确认请求——服务重启后**继续等待确认，而不是重头跑退款**。这就是 20.6 检查点机制的业务价值。
+
+### 28.11 ChatClient 级标准管道：安全/审批/压缩的统一组装
+
+`StandardPipelineFactory.cs` 在 **IChatClient 层**（不是 Agent 层）组装生产管道，注释里写明洋葱顺序：
+
+```
+ContentCapture(最外层) → SafetyOutput → SafetyInput → Logging → ToolApproval
+    → Compaction → ToolRoundCap → LLM(最内层)
+```
+
+```csharp
+// 工具轮次防护装在 baseClient 外层：FICC 每次迭代都会经过它（按 LLM 轮数计数）
+if (maxToolRounds is > 0) baseClient = new ToolRoundCapChatClient(baseClient);
+var compactedClient = CreateCompactedClient(baseClient, summarizerClient, settings, metrics);
+IChatClient chain = new ToolApprovalDelegatingClient(compactedClient, sessionId);
+chain = new LoggingDelegatingClient(chain, logger, sessionId);
+chain = new SafetyInputDelegatingClient(chain, keywordFilter);
+chain = new SafetyOutputWrapper(chain, safetyOptions, contentFilter);
+return new ContentCaptureChatClient(chain, sessionId, agentName);
+```
+
+**四个经典细节**：
+1. **⚠️ 含工具调用的响应必须原样放行**（`StandardPipelineFactory.cs:97` 注释原话）：输出过滤前先检查 `FunctionCallContent`，有就跳过过滤直接返回——**把工具调用响应当普通文本过滤会丢失 FunctionCallContent、中断工具循环**。这是输出安全中间件最容易踩的坑。
+2. **流式 PII 滑动窗口**：流式输出不能等全文再脱敏（那就不是流式了），用 20 字符的滑动窗口缓冲逐段过滤（`StreamingPiiWindowSize = 20`）。
+3. **超时转友好回复**：捕获非调用者取消的 `OperationCanceledException`，返回「服务响应超时，请稍后再试」的正常响应而不是抛异常——客服场景不能让超时炸掉对话。
+4. **轮次防护双层**：Agent 层 AsyncLocal 版（28.3）+ ChatClient 层装饰器版，后者天然按 FICC 迭代计数。
+
+### 28.12 多提供商统一接入：OpenAI 兼容协议 + 客户端缓存
+
+`AIAgentFactory.LlmClient.cs`：**所有支持 OpenAI 协议的厂商（含通义千问等）共用一个创建方法**，模型/提供商配置存数据库：
+
+```csharp
+private readonly ConcurrentDictionary<string, IChatClient> _llmClientCache = new();
+
+private IChatClient GetLlmClient(string modelId)
+{
+    if (_overrideChatClient is not null) return _overrideChatClient;   // 测试覆盖优先
+    return _llmClientCache.GetOrAdd(modelId, id =>
+    {
+        var model = _configDataProvider.GetLlmModel(id);       // 模型表：ModelCode + 提供商外键
+        var provider = _configDataProvider.GetLlmProvider(model.LlmId);  // 提供商表：ApiKey + BaseUrl
+        return CreateOpenAiChatClient(provider.ApiKey, provider.BaseUrl, model.ModelCode);
+    });
+}
+
+private static IChatClient CreateOpenAiChatClient(string apiKey, string baseUrl, string modelCode)
+{
+    var httpClient = new HttpClient(new SocketsHttpHandler
+    {
+        UseProxy = false,                              // 直连不走系统代理，避免代理空闲断连
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+    }) { Timeout = TimeSpan.FromMinutes(5) };
+    var openAIClient = new OpenAIClient(new ApiKeyCredential(apiKey), new OpenAIClientOptions
+    {
+        Endpoint = new Uri(baseUrl),
+        NetworkTimeout = TimeSpan.FromMinutes(5),
+        Transport = new HttpClientPipelineTransport(httpClient),
+    });
+    return openAIClient.GetChatClient(modelCode).AsIChatClient();
+}
+```
+
+**要点**：换模型 = 改数据库配置，不动代码；客户端按 ModelId 缓存避免重复创建；HttpClient 连接池寿命/超时显式调优（长连接被代理/网关空闲掐断是生产常见坑）；摘要模型独立配置（用便宜模型，见 28.6）。
+
+### 28.13 历史 + 摘要游标 + CAS 乐观锁：生产级长对话记忆
+
+`ChatHistoryContextProvider.cs`（继承 `ChatHistoryProvider`）——比官方 Step05「溢出进向量库」更进一步的方案：**旧消息滚动摘要 + 游标增量 + 并发安全**：
+
+```
+两张表分工：
+  ai_chat_history      原始消息，sequence 递增，永不删除（事实源）
+  ai_session_memories  每会话一行：摘要文本 + cursor（已压缩到的序号）+ version（乐观锁）
+
+ProvideChatHistoryAsync 六步：
+  ① Load(cursor)          读上次摘要与游标（首次 cursor=-1）
+  ② 增量读                只取 sequence > cursor 的消息
+  ③ 滑动窗口              保留最近 preserveTurns*2 条原文（默认 4 轮=8 条）
+  ④ Summarize             旧摘要 + 待压缩消息 → 廉价模型合并成新摘要
+                          （token 低于阈值 2500 时跳过压缩）
+  ⑤ CAS 写入              首次 INSERT；后续带 version 的 UPDATE，冲突重试（最多 3 次）
+  ⑥ 返回                  [system 摘要消息] + 保留的原文消息
+```
+
+**游标推进示例**（源码注释原例）：
+
+```
+首次：cursor=-1，读 seq 1-20 → 压缩 1-12，保留 13-20，写 summary + cursor=12
+下次：cursor=12，读 seq 13-20 → 刚好 8 条无需压缩，返回 摘要+13-20
+再聊：cursor=12，读 seq 13-30 → 压缩 13-22，保留 23-30，更新 summary + cursor=22
+```
+
+**白话理解**：游标 = 「书签」，记着"摘要到第 12 条了"，下次从第 13 条读起，不重头读。CAS 乐观锁 = 「多人协作文档」：你基于第 3 版改摘要，提交时发现别人已经改到第 4 版了——那就重读最新版再改一次（最多重试 3 次），不会把别人的修改覆盖掉。
+
+**要点**：原文永不删（审计可回溯），LLM 只看「摘要 + 近期原文」；游标让每次只处理增量；CAS 乐观锁解决多实例并发写同一会话摘要。与 18.1 Compaction 的区别：Compaction 压缩的是**本次请求视图**（历史不动），这里摘要**就是返回的历史视图本身**（但原始表仍完整）。
+
+### 28.14 工作流生命周期编排：会话锁 + 最新检查点恢复
+
+`WorkflowRunner.cs`（261 行，注释极详尽）是服务与 MAF 工作流引擎之间的桥：
+
+```
+用户消息 → CallCenterService.ProcessAsync → 路由判断意图
+  ├─ 新流程 → RunWorkflowAsync：InProcessExecution.RunStreamingAsync(workflow, input, checkpointManager)
+  └─ 已有流程 → ResumeWorkflowAsync：GetLatestCheckpointAsync(sessionId)
+                → InProcessExecution.ResumeStreamingAsync(workflow, checkpoint, manager)
+  共同步骤：获取会话锁（同一会话串行执行）→ DriveLoopAsync 事件循环
+            → WorkflowEventDispatcher 分发事件 → RequestPort 请求存为 PendingRequest
+            → 用户下条消息带着回答来 → SendResponseAsync 恢复
+```
+
+**五个生产要点**：
+1. **会话锁**（`IWorkflowLockProvider`）：同一会话的工作流必须串行——两条消息并发进同一流程会踩踏 state。白话：一个窗口一次只服务一位客户，俩人的材料混在一个抽屉里就乱了。
+2. **恢复用最新检查点**：`CheckpointManager.GetLatestCheckpointAsync(sessionId)`，不需要自己记 checkpointId。
+3. **PendingRequest 外置**：等待中的 RequestPort 请求存进业务状态表（ai_session_state），跨进程知道「在等什么」。白话：把「补材料通知单」贴冰箱上——家里谁（哪个进程/实例）打开冰箱都知道还缺什么材料。
+4. **重复确认防护**：流程已完成后用户再发「确认」，返回固定回复「该流程已处理完成，请勿重复确认」——幂等保护。白话：电梯按钮按十次也只来一部电梯，退款绝不能因为用户多说了句"确认"就退两次。
+5. **存储可降级**：`ICheckpointStore` 为 null 时用 InMemory（开发环境），生产注入 Postgres/Redis 实现（28.4）。
+
+### 28.15 这些用法对应本报告哪些章节
+
+| 实战模式 | 基础章节 |
+|---|---|
+| 配置驱动工厂 / 意图 Agent | 2、7、24 |
+| 双路径中间件 / 审计 / AsyncLocal 陷阱 | 4.2、4.8 |
+| ChatClient 标准管道 / 工具调用放行 / 流式脱敏 | 4.4、6.2 |
+| 多提供商接入 / 客户端缓存 | 24 |
+| 自定义历史 / checkpoint 存储 | 5.3、20.6 |
+| 摘要游标 + CAS | 5.3、16、18 |
+| 压缩工程化 / 指标装饰器 | 18.1 |
+| Skills 双 Provider / 审批门控 | 14.3、6.3 |
+| 业务 Provider 容错 | 4.5、16 |
+| 工作流 SSE / 生命周期编排 / 会话锁 | 20.1、20.6、20.7、22.2 |
+| checkpoint 概念澄清 | 20.6、16.0 |
+
+---
+
+## 29. 上游变更日志（b2a0b47cf → 9fb8620f7）
+
+> 2026-12-02 同步 fork 时带进来的 6 个上游提交，逐个查明性质与文档影响。**凡影响文档的均已核实并改进对应章节**。
+
+| # | 提交 / PR | 性质 | 内容 | 文档影响 |
+|---|---|---|---|---|
+| 1 | `145f31bc9` #10427 | 依赖升级 + API 改名 | Azure.AI.Projects **3.0.0 GA**、MEAI 11.0.1、OpenAI 2.15.0；`GetProjectResponsesClient()` → `GetResponsesClient()`；`AsIChatClientWithStoredOutputDisabled` 新增泛型重载（支持 includeReasoningEncryptedContent）；FoundryAITool 适配 OpenAI 2.15.0 的 GA computer 工具 | 报告客户端创建代码均已用新名（6.10/7/10/11/24 章） |
+| 2 | `dab94e05a` #10477 | **破坏性 + 安全加固** | A2A Card URL 校验：`GetAIAgentAsync` / `card.AsAIAgent` 必须传 **allowedHosts 白名单**；`AllowAgentCardHostsInsecureHttp` 显式放行本地 http；**远程回复强制 assistant 角色**（防远程伪造 system/user 角色） | 15.1/15.4/24/26 章已更新；防角色伪造说明补进 15.1 |
+| 3 | `6b9db07a0` #10484 | **破坏性改名** | `Microsoft.Agents.AI.GitHub.Copilot` → `Microsoft.Agents.AI.Copilot`；`GitHubCopilotAgent` → `MicrosoftCopilotAgent`；SDK 迁到 Microsoft.Copilot.SDK 2.0.4，新增**权限请求回调**（`PermissionRequest` → `PermissionDecision.ApproveOnce()/Reject()`） | 24/27 章已更新 |
+| 4 | `791c3e6ad` #10487 | **破坏性语义反转** | Shell `ConfineWorkingDirectory`（默认 true）→ `DisableWorkingDirectoryResetOnEachCall`（默认 false）；明确"目录重置**不限制文件访问**"，真隔离要用 DockerShellExecutor | 6.8 章已更新 |
+| 5 | `a4fc6f26d` #10466 | 安全加固（fix） | 声明式工作流 PowerFx **表达式限制**：长度上限（可配）+ 嵌套 ≤500 层，构建期与求值期双重校验，超限抛 `DeclarativeActionException` | 20.9 章已补说明 |
+| 6 | `9fb8620f7` #10495 | 仅测试 | 跳过 flaky 的 Foundry annotation 流测试 | 无文档影响 |
+
+**怎么读这张表**：
+- 3 个破坏性变更（#10477/#10484/#10487）意味着旧 API 被移除或语义改变——照着旧代码/旧文档写会编译失败或行为相反，本报告已全部按新 API 修正；
+- #10466 是安全修复：防恶意/损坏的 YAML 用超长、深嵌套表达式拖垮解析器；
+- #10427 是依赖 GA 升级，顺带的方法改名影响所有 Foundry 示例代码。
+
+**以后再同步上游时**：按本章格式追加新批次（提交范围 + 性质 + 文档影响），保持报告与代码一致。
 
 ---
 
