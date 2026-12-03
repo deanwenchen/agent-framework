@@ -1,5 +1,56 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+// ============================================================================
+// 示例：Agent_Step11_Middleware —— 给 Agent 叠加多层中间件
+// （基于 DashScope 通义千问）
+// ============================================================================
+//
+// 【本示例的作用】
+//   演示多种中间件层如何协同工作：
+//   - chat client 级中间件（全局 / 每次请求）：在消息送进 LLM 前后做处理；
+//   - Agent run 级中间件：PII 脱敏、内容护栏（guardrail）；
+//   - 函数调用级中间件：日志、改写工具返回值；
+//   - 人在回路审批：对敏感函数调用先问用户；
+//   - MessageAIContextProvider：往 Agent 请求里注入额外的上下文消息。
+//
+// 【学习点】
+//   1. clientFactory：在底层 IChatClient 上叠加 chat client 中间件（如 ChatClientMiddleware）。
+//   2. AIAgent.AsBuilder().Use(...)：叠加 Agent run 级 / 函数调用级中间件。
+//   3. 函数调用中间件签名：(AIAgent, FunctionInvocationContext, next, CancellationToken) → ValueTask<object?>。
+//   4. Agent run 中间件签名：(messages, session, options, innerAgent, CancellationToken) → Task<AgentResponse>。
+//   5. ChatClientAgentRunOptions：每次请求临时加工具 / 加 chat client 中间件。
+//   6. UseAIContextProviders：注入 MessageAIContextProvider，给 Agent 补充上下文消息。
+//
+// 【运行前准备】
+//   $env:DASHSCOPE_API_KEY="<你的通义千问 API 密钥>"
+//   $env:DASHSCOPE_MODEL_NAME="qwen-plus"   # 可选
+//   dotnet run
+//
+// 【ASCII 流程图】
+//
+//   用户输入
+//      │
+//      ▼
+//   ┌──────────────────────────────────────────────┐
+//   │  Agent run 中间件                              │
+//   │  ├─ PIIMiddleware（脱敏电话/邮箱/姓名）         │
+//   │  └─ GuardrailMiddleware（拦截 harmful 等词）    │
+//   └────────────────────┬─────────────────────────┘
+//                        ▼
+//   ┌──────────────────────────────────────────────┐
+//   │  函数调用中间件                                │
+//   │  ├─ FunctionCallMiddleware（调用前后日志）      │
+//   │  └─ FunctionCallOverrideWeather（改写天气结果） │
+//   └────────────────────┬─────────────────────────┘
+//                        ▼
+//   ┌──────────────────────────────────────────────┐
+//   │  chat client 中间件（clientFactory 注入）      │
+//   │  └─ ChatClientMiddleware（LLM 调用前后日志）   │
+//   └────────────────────┬─────────────────────────┘
+//                        ▼
+//                DashScope / qwen-plus
+// ============================================================================
+
 // Middleware — Chain multiple middleware layers on an agent
 //
 // This sample shows multiple middleware layers working together with Microsoft Foundry:

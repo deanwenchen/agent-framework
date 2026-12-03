@@ -1,5 +1,57 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+// ============================================================================
+// 示例：Agent_Step01_UsingFunctionToolsWithApprovals —— 需要人工审批的函数工具
+// （基于 DashScope 通义千问）
+// ============================================================================
+//
+// 【本示例的作用】
+//   演示“人在回路（human-in-the-loop）”的工具调用：把一个普通函数包装成
+//   ApprovalRequiredAIFunction，模型每次想调用它时，都先在控制台询问用户是否批准，
+//   用户回复 Y 才真正执行。适合用在“发邮件、删数据、扣款”等有副作用的操作上。
+//   同时演示了非流式（RunAsync）与流式（RunStreamingAsync）两种用法。
+//   如果把 Agent 部署成服务，可结合 PersistedConversations 示例在等待用户输入期间
+//   持久化对话历史。
+//
+// 【学习点】
+//   1. ApprovalRequiredAIFunction：把任意 AIFunction 包装成“需审批”的工具，
+//      模型调用时会生成 ToolApprovalRequestContent 而不是直接执行。
+//   2. 从 AgentResponse.Messages 里收集 ToolApprovalRequestContent，逐个向用户确认。
+//   3. functionApprovalRequest.CreateResponse(bool) 生成用户审批结果消息，
+//      再通过 RunAsync(userInputResponses, session) 把审批结果回传给 Agent。
+//   4. 循环处理，直到没有新的审批请求为止。
+//
+// 【运行前准备】
+//   $env:DASHSCOPE_API_KEY="<你的通义千问 API 密钥>"
+//   $env:DASHSCOPE_MODEL_NAME="qwen-plus"   # 可选
+//   dotnet run
+//
+// 【ASCII 流程图】
+//
+//   用户: "阿姆斯特丹天气怎么样？"
+//              │
+//              ▼
+//   ┌────────────────────────────────────────┐
+//   │  AIAgent (DashScope / qwen-plus)        │
+//   │  Tools: [ GetWeather (需审批) ]          │
+//   └──────────────────┬─────────────────────┘
+//                      │ 模型想调用 GetWeather
+//                      ▼
+//   ┌────────────────────────────────────────┐
+//   │  返回 ToolApprovalRequestContent        │
+//   │  控制台提示: "是否批准调用 GetWeather?"  │
+//   └──────────────────┬─────────────────────┘
+//                      │ 用户输入 Y / n
+//                      ▼
+//   ┌────────────────────────────────────────┐
+//   │  CreateResponse(approved) → 回传 Agent  │
+//   │  批准 → 真正执行 GetWeather 并返回结果   │
+//   │  拒绝 → 模型据拒接原因重新组织回答       │
+//   └──────────────────┬─────────────────────┘
+//                      ▼
+//                Console 输出最终回答
+// ============================================================================
+
 // Function Tools with Approvals — Human-in-the-loop tool execution
 //
 // This sample demonstrates how to use function tools that require human
