@@ -181,7 +181,9 @@ dotnet/src/
 ├── Microsoft.Agents.AI.Harness        # Harness（Todo/模式/循环等任务套件）
 ├── Microsoft.Agents.AI.DevUI          # 本地调试界面
 ├── Microsoft.Agents.AI.Hosting.*      # 各种托管（AspNetCore/A2A/AGUI/OpenAI/AzureFunctions）
-├── Microsoft.Agents.AI.Foundry.Hosting# Foundry 托管
+├── Microsoft.Agents.AI.Foundry.Hosting# Foundry 托管核心（Agent注册/Session/Checkpoint/Toolbox MCP）
+│   └── .Foundry.Hosting.Responses   # Responses 协议（AddFoundryResponses/MapFoundryResponses）#10494 拆分
+│   └── .Foundry.Hosting.A2A         # A2A 协议（仍空占位，计划中）
 ├── Microsoft.Agents.AI.Mem0 / .Valkey / .CosmosNoSql  # 记忆后端
 ├── Microsoft.Agents.AI.Tools.Shell    # Shell 工具
 ├── Microsoft.Agents.AI.LocalCodeAct   # 本地代码执行
@@ -446,7 +448,7 @@ ChatClientAgent.RunCoreAsync                          [ChatClientAgent.cs:234]
 | 模式 | 触发条件 | 行为 |
 |---|---|---|
 | **框架管历史**（默认） | 服务不返回 ConversationId | `ChatHistoryProvider`（默认 `InMemoryChatHistoryProvider`）在每次运行前加载历史、运行后存新消息。历史存在 session 里，随 session 序列化 |
-| **服务端管历史** | 服务返回 ConversationId（如 Foundry Agent 服务、OpenAI Conversations） | session 只记一个 `ConversationId`，每次请求带上它，服务端自己续历史。此时若你还配了 ChatHistoryProvider，默认**警告+抛异常+清空 Provider**（三个开关 `WarnOn/ThrowOn/ClearOnChatHistoryProviderConflict`，默认全 true，源码 `ChatClientAgentOptions.cs:87-105`） |
+| **服务端管历史** | 服务返回 ConversationId（如 Foundry Agent 服务、OpenAI Conversations） | session 只记一个 `ConversationId`，每次请求带上它，服务端自己续历史。此时若你还配了 ChatHistoryProvider，默认**警告→抛异常**（三个开关 `WarnOn/ThrowOn/ClearOnChatHistoryProviderConflict` 默认全 true，源码 `ChatClientAgentOptions.cs:87-105`；执行顺序见 `ChatClientAgent.cs:872→883→889`）。⚠️ 别误解：默认 ThrowOn=true 会**先抛出**，第三个「清空 Provider」分支**根本走不到**——只有关掉 ThrowOn 才轮到清空 |
 
 > 用 `agent.CreateSessionAsync(conversationId)` 可以直接绑定一个服务端已有对话（`ChatClientAgent.cs:486`）。
 
@@ -594,15 +596,16 @@ AIAgent wrapped = agent.AsBuilder()
 async ValueTask<object?> FunctionCallMiddleware(AIAgent agent, FunctionInvocationContext context,
     Func<FunctionInvocationContext, CancellationToken, ValueTask<object?>> next, CancellationToken ct)
 {
-    Console.WriteLine($"Function Name: {context.Function.Name} - Pre-Invoke");
+    Console.WriteLine($"Function Name: {context!.Function.Name} - Middleware 1 Pre-Invoke");
     var result = await next(context, ct);
-    Console.WriteLine($"Function Name: {context.Function.Name} - Post-Invoke");
+    Console.WriteLine($"Function Name: {context!.Function.Name} - Middleware 1 Post-Invoke");
     return result;
 }
 
 async ValueTask<object?> FunctionCallOverrideWeather(AIAgent agent, FunctionInvocationContext context,
     Func<FunctionInvocationContext, CancellationToken, ValueTask<object?>> next, CancellationToken ct)
 {
+    Console.WriteLine($"Function Name: {context!.Function.Name} - Middleware 2 Pre-Invoke");
     var result = await next(context, ct);
     if (context.Function.Name == nameof(GetWeather))
     {
@@ -679,7 +682,7 @@ async Task<ChatResponse> ChatClientMiddleware(
 | `ApprovalNotRequiredFunctionBypassingChatClient` | 是（可关） | 混合工具场景：不需审批的工具被 FICC 一并转成审批请求时，把它摘出来存进 session，下轮自动按「已批准」注入，你只需处理真正要人批的 |
 | `InvocableFunctionBypassingChatClient` | 否（`EnableInvocableFunctionBypassing`） | 前端工具（声明式）+后端工具混合时，后端调用先存起来下轮自动执行，避免 call_id 悬空 |
 | `FunctionInvokingChatClient`（MEAI） | 是（管道里没有才加） | 函数调用循环本体。`AllowConcurrentInvocation` 控制多工具并行执行（默认 false）；`MaximumIterationsPerRequest` 限制循环轮数 |
-| `MessageInjectingChatClient` | 否（`EnableMessageInjection`） | 允许工具代码在循环中 `EnqueueMessages` 注入新消息，下一轮 LLM 调用带上（Step19 演示） |
+| `MessageInjectingChatClient` | 否（`EnableMessageInjection`） | 允许工具代码在循环中 `EnqueueMessagesAsync(session, messages, ct)` 注入新消息，下一轮 LLM 调用带上（Step19 演示） |
 | `PerServiceCallChatHistoryPersistingChatClient` | 否（`RequirePerServiceCallChatHistoryPersistence`） | 每轮服务调用后就持久化历史，而不是整次 Run 结束才存（Step19） |
 | `DeferredOpenTelemetryChatClient` | 是（惰性） | 占位的聊天级遥测；`OpenTelemetryAgent` 激活它后才发 span（见第 12 章） |
 
@@ -901,7 +904,7 @@ Guard railed response: ...
 用户输入
   │ ① Agent中间件 Pre        ← 只能看到本轮输入（历史还没加载！）
   ▼
-  │ ② ChatHistoryProvider.Provide  ← 决定返回哪些历史，与输入合并
+  │ ② ChatHistoryProvider.ProvideChatHistoryAsync  ← 决定返回哪些历史，与输入合并
   ▼
   │ ③ Provider.Invoking      ← 注入记忆/RAG/工具，消息打来源戳
   ▼
@@ -911,7 +914,7 @@ Guard railed response: ...
   │
   │ ⑥ ChatClient中间件 Post  ← 可改 LLM 响应，每轮都触发
   ▼
-  │ ⑦ ChatHistoryProvider.Store ★历史定稿：决定哪些消息入库
+  │ ⑦ ChatHistoryProvider.StoreChatHistoryAsync ★历史定稿：决定哪些消息入库
   ▼
   │ ⑧ Provider.Invoked       ← 只读消化（提取记忆），默认不改消息
   ▼
@@ -925,13 +928,15 @@ Guard railed response: ...
 | 机制 | 时机 | 看到的消息视图 | 能改什么 | 改动进历史吗？ |
 |---|---|---|---|---|
 | Agent 中间件 Pre | Run 入口，**历史加载前** | 仅本轮用户输入 | 输入消息 | ✅ 进（改后的输入走完整流程） |
-| ChatHistoryProvider.Provide | 输入之后、Provider 之前 | 已存的历史 | 返回哪些历史 | 它决定历史视图本身 |
+| ChatHistoryProvider.ProvideChatHistoryAsync | 输入之后、Provider 之前 | 已存的历史 | 返回哪些历史 | 它决定历史视图本身 |
 | Provider.Invoking | 进管道前，每 Run 一次 | 输入 + 历史 | 注入指令/消息/工具 | ⚠️ 注入的消息**默认会进历史**（带来源戳，可用过滤器排除） |
 | ChatClient 中间件 | **每轮 LLM 调用**前后 | 完整请求（第②轮起含工具结果） | 最终请求 / LLM 响应 | ✅ 响应改动会进（Agent 拿的是管道返回的响应）；输入改动需原位修改同一列表才影响持久化 |
 | 函数中间件 | 每次工具执行前后 | 工具参数 / 返回值 | 参数、结果、跳过执行 | ✅ 改后的结果作为 FunctionResultContent 进历史 |
-| ChatHistoryProvider.Store | Run 收尾 ★ | 本轮全部新消息 | 决定存什么 | **最终守门人** |
+| ChatHistoryProvider.StoreChatHistoryAsync | Run 收尾 ★ | 本轮全部新消息 | 决定存什么 | **最终守门人** |
 | Provider.Invoked | 历史定稿后 | 请求 + 响应（只读） | 默认只提取/存储，不改消息 | — |
 | Agent 中间件 Post | Run 返回后 | 最终响应 | 输出消息 | ❌ **不进！历史已定稿** |
+
+> 📌 **方法名对照**（`ChatHistoryProvider.cs`）：公开入口是 `InvokingAsync`(:111)/`InvokedAsync`(:214)，它们内部再调可重写的 `ProvideChatHistoryAsync`(:184)/`StoreChatHistoryAsync`(:298)。上表写的是**你自定义 Provider 时真正要重写的那两个**。不存在名为 `Provide`/`Store` 的方法。
 
 **三个反直觉的事实（都能从源码推出）**：
 
@@ -1034,7 +1039,7 @@ sequenceDiagram
 
 **是什么**：默认整次 Run 结束才存历史（原子性）。开启 `RequirePerServiceCallChatHistoryPersistence = true` 后，工具循环里**每轮 LLM 调用后**就存一次——进程中途崩溃也能恢复中间状态（代价：可能存下「有工具调用没结果」的半成品历史）。
 
-**配套功能**：`EnableMessageInjection = true` 后，工具代码可以通过 `MessageInjectingChatClient.EnqueueMessages(...)` 在循环中插入新用户消息，下一轮 LLM 调用会带上。
+**配套功能**：`EnableMessageInjection = true` 后，工具代码可以通过 `MessageInjectingChatClient.EnqueueMessagesAsync(session, messages, cancellationToken)` 在循环中插入新用户消息，下一轮 LLM 调用会带上（`MessageInjectingChatClient.cs:192`；示例头部注释写的 `EnqueueMessages` 是简写，真实方法名带 `Async`）。
 
 **示例**：`Agent_Step19_InFunctionLoopCheckpointing/Program.cs`（头部注释明确说明了这两个机制与取舍）。
 
@@ -1912,21 +1917,25 @@ sequenceDiagram
 
 **机制**：
 - `A2ACardResolver`（A2A SDK）从服务器拉 **Agent Card**（名片：名字/描述/技能/支持的协议与输入输出模式）。`GetAgentCardAsync()` 在 **resolver** 上，不在 A2AAgent 上。
-- `GetAIAgentAsync(allowedHosts, ...)` / `card.AsAIAgent(allowedHosts, ...)` / `a2aClient.AsAIAgent()` 是 MAF 的扩展（`Microsoft.Agents.AI.A2A/Extensions/`），把远程 Agent 包成本地 `AIAgent`——之后 `RunAsync`/`RunStreamingAsync`/session 用法与本地 Agent 一致。**前两个必须传 allowedHosts 白名单**（防 Card 把调用引到恶意主机）。
+- `GetAIAgentAsync(allowedHosts, ...)` / `card.AsAIAgent(allowedHosts, ...)` / `a2aClient.AsAIAgent()` 是 MAF 的扩展（`Microsoft.Agents.AI.A2A/Extensions/`），把远程 Agent 包成本地 `AIAgent`——之后 `RunAsync`/`RunStreamingAsync`/session 用法与本地 Agent 一致。**前两个必须传 allowedHosts 参数**（防 Card 把调用引到恶意主机）。⚠️ 别误解：参数必填但类型**可空**——源码注释明示「pass null to allow any host」（`AgentCardExtensions.cs:27-29`），传 `null` 等于**关闭主机校验**（仍强制 https）；传空列表则谁都不许。Card 来自不可信源时务必传真实白名单。
 - `A2AAgent` 构造函数接收 `IA2AClient`（不是 Uri）：`A2AAgent(IA2AClient, A2AAgentOptions?, ILoggerFactory?)`。`A2AAgentOptions`：`Id / Name / Description / AllowAgentCardHostsInsecureHttp`。
 - **远程回复强制 assistant 角色**（上游 #10477 安全加固）：不管远程 Agent 在协议里把消息标成什么角色，本地一律改写为 `ChatRole.Assistant`。白话：防止恶意远程把回复伪装成 system/user 消息来注入指令——源码注释原话 "never let its reply surface as anything but an assistant message"（`A2AAgent.cs`）。
 
 **协议选择**（`A2AAgent_ProtocolSelection/Program.cs`）：
 
 ```csharp
-// gRPC 需要先注册客户端工厂
-A2AGrpcClientRegistration.Register();
+// 协议来自环境变量，默认 HTTP+JSON（Program.cs:13）
+var protocolBinding = Environment.GetEnvironmentVariable("A2A_PROTOCOL_BINDING") ?? ProtocolBindingNames.HttpJson;
+
+// 只有选 gRPC 时才需要注册客户端工厂（Program.cs:17-22，条件块内）
+if (string.Equals(protocolBinding, ProtocolBindingNames.Grpc, StringComparison.OrdinalIgnoreCase))
+{
+    A2AGrpcClientRegistration.Register();
+}
 
 AgentCard agentCard = await agentCardResolver.GetAgentCardAsync();
-AIAgent agent = agentCard.AsAIAgent([new Uri(a2aAgentHost).Host], options: new A2AClientOptions
-{
-    PreferredBindings = [ProtocolBindingNames.Grpc]   // 或 HttpJson / JsonRpc（字符串常量）
-});
+A2AClientOptions options = new() { PreferredBindings = [protocolBinding] };  // 也可写死 HttpJson / JsonRpc / Grpc 常量
+AIAgent agent = agentCard.AsAIAgent([new Uri(a2aAgentHost).Host], options: options);
 ```
 
 默认偏好 HTTP+JSON，JSON-RPC 兜底；**没有 `A2AProtocol` 枚举**。
@@ -2237,7 +2246,7 @@ AIAgent agent = aiProjectClient.AsAIAgent(new ChatClientAgentOptions
 
 ## 18. 上下文压缩与聊天缩减
 
-> 两者都为了「历史太长、token 爆炸」，但机制不同：**Compaction 在发给模型前压缩本次请求的消息视图**（历史本身不动）；**ChatReducer 在历史存取时真正削减历史**。全部 Compaction API 标 `[Experimental]`（MAAI001，示例用 `#pragma warning disable MAAI001`）。
+> 两者都为了「历史太长、token 爆炸」，但机制不同：**Compaction 在发给模型前压缩本次请求的消息视图**（历史本身不动）；**ChatReducer 在历史存取时真正削减历史**。全部 Compaction API 标 `[Experimental]`（MAAI001）。示例靠 `dotnet/samples/Directory.Build.props:10` 的全局 `<NoWarn>$(NoWarn);MAAI001</NoWarn>` 抑制警告（Step18/Step13 本身**没有** pragma；Harness 等其它示例才用 `#pragma warning disable MAAI001`）。
 
 ### 18.1 CompactionProvider + 策略 + 触发器
 
@@ -2329,7 +2338,7 @@ AIAgent agent = ...AsIChatClientWithStoredOutputDisabled(deploymentName)   // �
 ```
 
 **触发条件**（`InMemoryChatHistoryProviderOptions`）：`ReducerTriggerEvent` 默认 `BeforeMessagesRetrieval`（历史即将用于新一次 Run 前执行），可选 `AfterMessageAdded`（写入后立即执行）。MEAI 自带 `MessageCountingChatReducer(n)`（只留 n 条）和 `SummarizingChatReducer`。
-**纠错**：Step13 用的是 `MessageCountingChatReducer`；`TruncatingChatReducer` 是 Step05（BoundedChatHistory）的示例本地类，不是框架 API。另：任意 Compaction 策略可经 `AsChatReducer()` 适配成 IChatReducer（HarnessAgent 内部就这么用）。
+**纠错**：Step13 用的是 `MessageCountingChatReducer`；`TruncatingChatReducer` 是 **AgentWithMemory_Step05_BoundedChatHistory** 的示例本地类，不是框架 API（别与 Agents/Agent_Step05_Observability 混淆）。另：任意 Compaction 策略可经 `AsChatReducer()` 适配成 IChatReducer（HarnessAgent 内部就这么用）。
 
 ---
 
@@ -2337,7 +2346,7 @@ AIAgent agent = ...AsIChatClientWithStoredOutputDisabled(deploymentName)   // �
 
 **白话**：给 Agent 配齐「办公套装」：待办本、计划/执行两种模式、文件柜、后台员工、循环督导。开箱就能自主干活，不用自己一件件攒。
 
-**是什么**：把「能自主干活的 Agent」需要的成套组件打包：待办管理、计划/执行模式、文件记忆、文件访问、后台子 Agent、循环执行、工具审批、自动压缩。`HarnessAgent` 在独立包 `Microsoft.Agents.AI.Harness`；各 Provider 在核心包 `Microsoft.Agents.AI/Harness/` 目录。
+**是什么**：把「能自主干活的 Agent」需要的成套组件打包：待办管理、计划/执行模式、文件记忆、文件访问、后台子 Agent、循环执行、工具审批、自动压缩。`HarnessAgent` 在独立包 `Microsoft.Agents.AI.Harness`；多数 Provider 在核心包 `Microsoft.Agents.AI/Harness/` 目录（Todo/AgentMode/FileMemory/FileAccess/BackgroundAgents），但 **AgentSkillsProvider 例外**，在 `Microsoft.Agents.AI/Skills/` 目录（见 14.2）。
 
 ### 19.1 HarnessAgent：一键组装
 
@@ -2616,7 +2625,7 @@ sequenceDiagram
 | `WorkflowWarningEvent` | 非致命警告 | 提示 | Data=message | WorkflowEvent |
 | `SubworkflowWarningEvent` | 子工作流警告 | 提示哪个子流程 | SubWorkflowId, message | **WorkflowWarningEvent** |
 
-> 说明：`WorkflowEvent` / `ExecutorEvent` / `SuperStepEvent` 是**抽象基类**，不单独跳；`RequestHaltEvent` 是 **internal** 内部停止信号，用户收不到。所以你能 switch 到的就是上表 14 个。
+> 说明：`WorkflowEvent` / `ExecutorEvent` / `SuperStepEvent` 是**基类**（源码为 `public class`，并非 abstract），但引擎**不单独发基类实例**，只发具体子类；`RequestHaltEvent` 是 **internal** 内部停止信号，用户收不到。上表 14 个是**核心包**的全部具体事件。⚠️ 别以为只有 14 个：专用编排/声明式包还会追加——Magentic 有 `MagenticPlanCreatedEvent`/`MagenticReplannedEvent`/`MagenticProgressLedgerUpdatedEvent`（见 20.8，基类 `MagenticOrchestratorEvent` 才是 abstract）；Declarative 包另有 `ConversationUpdateEvent`/`DeclarativeActionInvokedEvent`/`DeclarativeActionCompletedEvent`/`MessageActivityEvent` 4 个。用了这些包，switch 就要多覆盖对应事件。
 >
 > ⚠️ **别误解（继承与 switch 顺序）**：`AgentResponseEvent`/`AgentResponseUpdateEvent` **是** `WorkflowOutputEvent` 的子类，`SubworkflowErrorEvent` **是** `WorkflowErrorEvent` 的子类。C# switch 按书写顺序匹配——若把 `case WorkflowOutputEvent` 写在前面，Agent 的回答事件会被它"吞掉"，永远进不了 `case AgentResponseEvent`。**想单独处理子类，子类 case 必须写在父类 case 前面。**
 
@@ -2802,7 +2811,17 @@ builder.AddSwitch(spamDetectionExecutor, sb => sb
 // 多选路由：fan-out + 目标选择器（03_MultiSelection）
 builder.AddFanOutEdge(emailAnalysisExecutor,
     [handleSpamExecutor, emailAssistantExecutor, emailSummaryExecutor, handleUncertainExecutor],
-    (analysisResult, targetCount) => analysisResult.spamDecision == SpamDecision.Spam ? [0] : [1, 2]);
+    (analysisResult, targetCount) =>
+    {
+        if (analysisResult.spamDecision == SpamDecision.Spam) return [0];        // 垃圾邮件 → 只走 spam 处理
+        if (analysisResult.spamDecision == SpamDecision.NotSpam)
+        {
+            List<int> targets = [1];                                            // 正常邮件 → 邮件助手
+            if (analysisResult.EmailLength > LongEmailThreshold) targets.Add(2); // 长邮件追加 → 摘要器
+            return targets;
+        }
+        return [3];                                                             // 其它 → 不确定处理
+    });
 ```
 
 **纠错**：不存在 `AddConditionalEdge` / `AddParallelEdge`——正确是 `AddEdge<T>(source, target, condition)`、`AddSwitch`、`AddFanOutEdge`。
@@ -2896,8 +2915,8 @@ await run.RestoreCheckpointAsync(savedCheckpoint, CancellationToken.None);
 await using var newRun = await InProcessExecution.ResumeStreamingAsync(newWorkflow, savedCheckpoint, checkpointManager);
 ```
 
-**执行器自定义状态**：重写 `OnCheckpointingAsync`（`QueueStateUpdateAsync` 写）与 `OnCheckpointRestoredAsync`（`ReadStateAsync` 读）。示例：`Checkpoint/CheckpointAndResume`、`CheckpointAndRehydrate`、`CheckpointFromStore`、`CheckpointWithHumanInTheLoop`。
-**纠错**：不存在 `WithCheckpointing(new RedisCheckpointStore(...))`（builder 上）、`SaveCheckpointAsync()`、`RestoreFromCheckpointAsync()`；`CheckpointWithRedis` 示例目录目前只剩构建残留、无源码（**真实的 Redis checkpoint 存储实现见 28.4**）。保存是自动的，恢复走 `RestoreCheckpointAsync` / `ResumeStreamingAsync`。
+**执行器自定义状态**：重写 `OnCheckpointingAsync`（`QueueStateUpdateAsync` 写）与 `OnCheckpointRestoredAsync`（`ReadStateAsync` 读）。示例：`Checkpoint/CheckpointAndResume`、`CheckpointAndRehydrate`、`CheckpointWithHumanInTheLoop`（git 跟踪的仅此三个）。
+**纠错**：不存在 `WithCheckpointing(new RedisCheckpointStore(...))`（builder 上）、`SaveCheckpointAsync()`、`RestoreFromCheckpointAsync()`；`CheckpointWithRedis` 与 `CheckpointFromStore` 两个示例目录目前**只剩 bin/obj 构建残留、无源码**（git 零跟踪；**真实的 Redis checkpoint 存储实现见 28.4，但注意该项目生产实际走 Postgres**）。保存是自动的，恢复走 `RestoreCheckpointAsync` / `ResumeStreamingAsync`。
 
 **深入拆解：暂停那一刻到底干了什么、为什么能还原（源码级）**
 
@@ -3036,9 +3055,15 @@ case RequestInfoEvent requestInputEvt:
 **工具审批在工作流里**：`ApprovalRequiredAIFunction` 包装的工具，其审批请求以 `RequestInfoEvent` 携带 `ToolApprovalRequestContent` 出现（`Agents/GroupChatToolApproval/Program.cs`）：
 
 ```csharp
-case RequestInfoEvent e when e.Request.TryGetDataAs(out ToolApprovalRequestContent? approval):
-    await run.SendResponseAsync(e.Request.CreateResponse(approval.CreateResponse(approved: true)));
+case RequestInfoEvent e:
+{
+    if (e.Request.TryGetDataAs(out ToolApprovalRequestContent? approvalRequestContent))
+    {
+        // 链式两层 CreateResponse：内层是审批内容的答复，外层是请求端口的答复
+        await run.SendResponseAsync(e.Request.CreateResponse(approvalRequestContent.CreateResponse(approved: true)));
+    }
     break;
+}
 ```
 
 **Magentic 计划签核**：`MagenticWorkflowBuilder.RequirePlanSignoff()`（默认 true），请求类型 `MagenticPlanReviewRequest` 提供 `Approve()` / `Revise(...)`。
@@ -3151,6 +3176,12 @@ app.MapFoundryResponses();              // 映射端点（内部走 Azure AI Res
 app.Run();
 ```
 
+> ⚠️ **包拆分（上游 #10494，2026-12-03 已合并）**：原单包 `Microsoft.Agents.AI.Foundry.Hosting` 拆成两个：
+> - **`Microsoft.Agents.AI.Foundry.Hosting`**（核心）：Agent 注册与生命周期、`AddFoundryAgentSessionStore`、`WithFoundryCheckpointing`、Foundry Toolbox MCP（`AddFoundryToolboxService`/`AsLocalMcpTool`）、托管用户身份、监听端口
+> - **`Microsoft.Agents.AI.Foundry.Hosting.Responses`**：`AddFoundryResponses`/`MapFoundryResponses`、响应处理器、输入输出转换器、stored-output 检查
+>
+> **迁移**：用 Responses 功能就把包引用改成 `.Hosting.Responses`。**命名空间不变**（仍是 `Microsoft.Agents.AI.Foundry.Hosting`），扩展方法语法（`builder.AddFoundryResponses(agent)`）**无需改代码**；只有静态类写法要换类名（`ServiceCollectionExtensions` → `ResponsesServiceCollectionExtensions` 等）。`.Hosting.A2A` 仍是空占位项目。仓内示例钉拆分前版本、由 `responses/Directory.Build.targets` 自动重定向，故示例代码看起来没变。
+
 **要点（源码验证）**：
 - **一个容器只服务一个 Agent**：请求里的 model/agent.name 不用于选 Agent；`AddFoundryResponses` 只能调一次。
 - 自动补映射 `GET /readiness` 健康探针（缺失会导致 HTTP 424 `session_not_ready`）。
@@ -3158,7 +3189,7 @@ app.Run();
 - 会话存储：`AddFoundryAgentSessionStore(store)`；配置节 `ResponsesServer`（DefaultModel、ResilientBackground、SteerableConversations 等）。
 - 托管自动给 singleton agent 包 `OpenTelemetryAgent`。
 - `responses/` 下 20+ 场景示例：Hosted-MemoryAgent、Hosted-McpTools、Hosted-LocalCodeAct、Hosted-Workflow-Handoff、Hosted-Observability、Hosted-Steering 等。
-- 另有 Invocations 协议托管：`AddInvocationsServer()` + `MapInvocationsServer()`（`invocations/` 示例）。
+- 另有 Invocations 协议托管：`AddInvocationsServer()` + `MapInvocationsServer()`（`invocations/` 示例）。⚠️ 这两个方法**不是 MAF API**，来自外部 NuGet 包 `Azure.AI.AgentServer.Invocations`（示例 `using Azure.AI.AgentServer.Invocations;`）；且该路径**不自动映射 /readiness**，示例里是手写的。
 
 ### 21.2 OpenAI 兼容托管（自建 Web API）
 
@@ -3175,12 +3206,13 @@ builder.AddAIAgent("pirate", instructions: "...", chatClientServiceKey: "chat-mo
 
 var app = builder.Build();
 app.MapOpenAIResponses(agent);   // 固定 Agent → 默认路由 /{agent.Name}/v1/responses
-app.MapOpenAIResponses();        // 无参 → /v1/responses，按请求体 model 字段动态路由到 DI 里的 Agent
+app.MapOpenAIResponses();        // 无参 → /v1/responses，按请求体 agent.name（回退 metadata["entity_id"]）动态路由到 DI 里的 Agent
 app.MapOpenAIConversations();
 app.MapOpenAIChatCompletions(...);
 ```
 
 子路由：`POST /`、`GET {responseId}`、`POST {responseId}/cancel`、`DELETE {responseId}`、`GET {responseId}/input_items`。
+**动态路由键（源码核实，⚠️ 不是 model）**：无参 `MapOpenAIResponses()` 选 Agent 用的是请求体 **`agent.name`**，缺失时回退 **`metadata["entity_id"]`**，再 `GetKeyedService<AIAgent>(key)` 解析（`HostedAgentResponseExecutor.cs:157-167`、:68）。两者皆缺 → 报错 `missing_required_parameter: No 'agent.name' or 'metadata["entity_id"]' specified`；解析不到 → `agent_not_found`。**`model` 字段只用于回显，不参与选 Agent**——照「按 model 路由」写会失败。
 多用户隔离：`services.UseClaimsBasedAgentIsolation(...)`（`Microsoft.Agents.AI.Hosting.AspNetCore`）。
 **示例**：`DevUI_Step01_BasicUsage`、`05-end-to-end/AgentWebChat`（Aspire + 多协议）、`AspNetAgentAuthorization`（Keycloak 认证授权）。
 
@@ -3316,7 +3348,7 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 // 门户自定义 rubric：new GeneratedEvaluatorRef(name, version) 或 GeneratedEvaluatorRef.Latest(name) 混入
 ```
 
-**示例**：`02-agents/Evaluation/`（SimpleEval、ExpectedOutputs、CustomEvals、Multimodal）、`03-workflows/Evaluation/`（工作流评估）、`05-end-to-end/Evaluation/`（ConversationSplits、FoundryQuality、FoundryRubric、MixedProviders）。
+**示例**（目录均带 `Evaluation_` 前缀）：`02-agents/Evaluation/`（Evaluation_SimpleEval、Evaluation_ExpectedOutputs、Evaluation_CustomEvals、Evaluation_Multimodal）、`03-workflows/Evaluation/`（工作流评估）、`05-end-to-end/Evaluation/`（Evaluation_ConversationSplits、Evaluation_FoundryQuality、Evaluation_FoundryRubric、Evaluation_MixedProviders）。
 **纠错**：不存在 `ExpectedOutputEval` 类（期望输出是 `EvaluateAsync` 的参数）；`HarnessAgent` 与评估无关（见第 19 章）。
 
 ---
@@ -3342,7 +3374,7 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 | **Google Gemini** | `google-gemini/Agent_With_GoogleGemini` | `new ChatClientAgent(new Google.GenAI.Client(vertexAI: false, apiKey).AsIChatClient(model), ...)`（无专用 MAF 包；或社区 `GeminiChatClient`） |
 | **Ollama（本地）** | `ollama/Agent_With_Ollama` | `new OllamaApiClient(new Uri(endpoint), modelName).AsAIAgent(...)` |
 | **ONNX（离线）** | `onnx/Agent_With_ONNX` | `new OnnxRuntimeGenAIChatClient(modelPath).AsAIAgent(...)`（**不支持函数调用**） |
-| **Microsoft Copilot**（原 GitHub Copilot，上游 PR #10484 改名） | `microsoft-copilot/Agent_With_MicrosoftCopilot` | `await using CopilotClient copilotClient = new(new CopilotClientOptions { Mode = CopilotClientMode.CodingAgent, ... }); await copilotClient.StartAsync(); copilotClient.AsAIAgent(sessionOptions, ownsClient: true)`（包 `Microsoft.Agents.AI.Copilot` + `Microsoft.Copilot.SDK` 2.0.4；另有 BYOK 示例）。新 SDK 带**权限请求回调**：`PermissionRequest → PermissionDecision.ApproveOnce()/Reject()`，示例用它实现控制台审批 |
+| **Microsoft Copilot**（原 GitHub Copilot，上游 PR #10484 改名） | `microsoft-copilot/Agent_With_MicrosoftCopilot` | `await using CopilotClient copilotClient = new(new CopilotClientOptions { Mode = CopilotClientMode.CodingAgent, ... }); await copilotClient.StartAsync(); copilotClient.AsAIAgent(sessionOptions, ownsClient: true)`（包 `Microsoft.Agents.AI.Copilot` + `Microsoft.Copilot.SDK`，**当前 2.0.3**：#10484 迁 2.0.4 → #10505 回 pin 2.0.2 → #10510 升 2.0.3；另有 BYOK 示例）。**权限请求回调**：`PermissionRequest → PermissionDecision.ApproveOnce()/Reject()`，示例用它实现控制台审批。⚠️ 挂点已迁移：旧 `OnPermissionRequest = …` → 新 **`Permissions = new() { OnRequest = … }`**（`Agent_With_MicrosoftCopilot/Program.cs:33-35`），照旧写法编译不过 |
 | **A2A 远端** | `a2a/Agent_With_A2A` | `await new A2ACardResolver(new Uri(host)).GetAIAgentAsync([new Uri(host).Host], agentOptions)`（第 15 章） |
 | **Dapr Conversation** | `dapr/Agent_With_Dapr` | `services.AddDaprChatClient(opt => opt.ConversationComponentName = "ollama")` 后 `.AsAIAgent(...)` |
 | **自定义实现** | `custom/Agent_With_CustomImplementation` | 继承 `AIAgent` 重写 `RunCoreAsync`/`CreateSessionCoreAsync` 等（示例：UpperCaseParrotAgent） |
@@ -3397,7 +3429,7 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 
 ## 26. 纠错清单：旧文档错误对照
 
-> 旧版《MAF学习报告》《MAF功能详解》《关键概念对比》中以下 API **经源码反向 grep 确认不存在或写错**。两份旧文档按项目规则保留原样未删，本报告为修正后的权威版本。
+> 旧版《MAF学习报告》《MAF功能详解》《关键概念对比》中以下 API **经源码反向 grep 确认不存在或写错**。两份旧文档内容已核实并整合进本报告，**现已从仓库删除**（`MAF功能详解.md` 于提交 6e8fdaa00、`关键概念对比.md` 于 6155e9f84），本报告为修正后的权威版本。
 
 ### 26.1 核心与中间件
 
@@ -3458,7 +3490,7 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 | `CosmosNoSqlMemoryProvider` | `CosmosChatHistoryProvider`（历史）；Step08 实为 ChatHistoryMemoryProvider+CosmosVectorStore（语义记忆） |
 | `BasicTextRAGContextProvider`/`VectorStoreRAGProvider`/`FoundryServiceRAGProvider`/`Neo4jGraphRAGProvider` | 统一 `TextSearchProvider(search委托)`；Foundry 服务端 RAG 用 `FileSearchTool`+FoundryAgent；Neo4j 是外部包 `Neo4jContextProvider` |
 | `CompactionContextProvider` / `SlidingWindowCompactionStrategy(keepLastN: 10)` | `CompactionProvider(strategy)`；`(trigger, minimumPreservedTurns, target?)` |
-| Step13 用 `TruncatingChatReducer` | Step13 实为 MEAI `MessageCountingChatReducer(2)`；TruncatingChatReducer 是 Step05 示例本地类 |
+| Step13 用 `TruncatingChatReducer` | Step13 实为 MEAI `MessageCountingChatReducer(2)`；TruncatingChatReducer 是 **AgentWithMemory_Step05_BoundedChatHistory** 的示例本地类（注意别与 Agents/Agent_Step05_Observability 混淆） |
 
 ### 26.6 工作流
 
@@ -3470,7 +3502,7 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 | `AddSubWorkflow` | `subWorkflow.BindAsExecutor("id")` |
 | builder.`WithCheckpointing(new RedisCheckpointStore(...))` | 运行时传 `CheckpointManager`（`CreateInMemory()`/`CreateJson(FileSystemJsonCheckpointStore)`）；每超步自动保存 |
 | `SaveCheckpointAsync`/`RestoreFromCheckpointAsync` | 事件里拿 `CheckpointInfo`；`run.RestoreCheckpointAsync` / `InProcessExecution.ResumeStreamingAsync` |
-| `AddApproval("confirm", ...)` | `RequestPort.Create<TReq,TResp>` + `RequestInfoEvent` + `SendResponseAsync`；工具审批走 ApprovalRequiredAIFunction |
+| `AddApproval("confirm", ...)` | `RequestPort.Create<TReq,TResp>(string id)`（**id 必填**）+ `RequestInfoEvent` + `SendResponseAsync`；工具审批走 ApprovalRequiredAIFunction |
 
 ### 26.7 托管 / DevUI / AG-UI / 评估 / 其他
 
@@ -3486,7 +3518,7 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 
 ### 26.8 旧文档写对的部分（予以保留确认）
 
-`AIProjectClient.AsAIAgent`、`OpenAIClient.GetChatClient().AsAIAgent`、`AnthropicClient`、Ollama/ONNX/Microsoft Copilot（原 GitHub Copilot）入口方向、`AddFoundryResponses`/`MapFoundryResponses`、`MapOpenAIResponses`、`FoundryAITool.CreateComputerTool()`、Compaction 六策略与触发器名、Harness 的 HarnessAgent/TodoProvider（5 工具名）/AgentModeProvider（mode_get/mode_set）/LoopAgent/BackgroundAgentsProvider/FileAccessProvider、执行器类型名（Executor/StatefulExecutor/FunctionExecutor/ChatProtocolExecutor/AggregatingExecutor/ChatForwardingExecutor/IResettableExecutor）、编排构建器名（Handoff/Magentic/GroupChat/Concurrent/RoundRobinGroupChatManager）、DeclarativeWorkflowBuilder+PowerFx、ExternalRequest/ExternalResponse——均经源码确认存在。
+`AIProjectClient.AsAIAgent`、`OpenAIClient.GetChatClient().AsAIAgent`、`AnthropicClient`、Ollama/ONNX/Microsoft Copilot（原 GitHub Copilot）入口方向、`AddFoundryResponses`/`MapFoundryResponses`、`MapOpenAIResponses`、`FoundryAITool.CreateComputerTool()`、Compaction **七**策略（ChatReducer/ContextWindow/Pipeline/SlidingWindow/Summarization/ToolResult/Truncation）与触发器名、Harness 的 HarnessAgent/TodoProvider（5 工具名）/AgentModeProvider（mode_get/mode_set）/LoopAgent/BackgroundAgentsProvider/FileAccessProvider、执行器类型名（Executor/StatefulExecutor/FunctionExecutor/ChatProtocolExecutor/AggregatingExecutor/ChatForwardingExecutor/IResettableExecutor）、编排构建器名（Handoff/Magentic/GroupChat/Concurrent/RoundRobinGroupChatManager）、DeclarativeWorkflowBuilder+PowerFx、ExternalRequest/ExternalResponse——均经源码确认存在。
 
 ---
 
@@ -3498,14 +3530,14 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 第 1 天  01-get-started/01_hello_agent → 02_add_tools → 03_multi_turn
          （跑通：创建 Agent、工具循环、会话）
 第 2 天  Agents/Agent_Step01(审批) → Step02(结构化输出) → Step03(持久化)
-         → Step11(四层中间件，重点！) → Step17(自定义 Provider)
+         → Step11(四层中间件，重点！) → Step17(AdditionalAIContext，多 Provider 注入)
 第 3 天  Step05(OTel) → Step09(Agent 套 Agent) → Step12(插件/DI)
          → Step20(动态工具) → Step24(多模型路由)
 第 4 天  AgentWithMemory_Step01 → AgentWithRAG_Step01 → Step13/Step18(缩减/压缩)
 第 5 天  03-workflows/_StartHere/01→07 → ConditionalEdges → Concurrent
          → Checkpoint → HumanInTheLoop → Orchestration(Handoff/Magentic)
 第 6 天  Harness_Step01(Research) → Step05(Loop) → AgentSkills → MCP → A2A
-第 7 天  04-hosting/FoundryHostedAgents → DevUI → AGUI → 05-end-to-end/AgentWebChat
+第 7 天  04-hosting/FoundryHostedAgents → 02-agents/DevUI → 02-agents/AGUI → 05-end-to-end/AgentWebChat
 ```
 
 ### 27.2 示例目录索引（已核实）
@@ -3513,12 +3545,14 @@ AgentEvaluationResults results = await agent.EvaluateAsync(queries, evaluator);
 ```
 dotnet/samples/
 ├── 01-get-started/            01_hello_agent 02_add_tools 03_multi_turn 04_memory
-│                              05_first_workflow 06_host_your_agent 07_agent_with_di
-│                              08_agent_web_api / 08_web_api_agent
+│                              05_first_workflow（以上 5 个有源码）
+│                              ⚠️ 06_host_your_agent 仅「Has Moved」占位 README（迁往 durable-extension）
+│                              ⚠️ 07_agent_with_di / 08_agent_web_api / 08_web_api_agent 零源码零 git 跟踪（本地编译残留）
 ├── 02-agents/
 │   ├── Agents/                Step01~24（审批/结构化/持久化/历史存储/OTel/DI/MCP工具/
 │   │                          图片/Agent工具/后台响应/中间件/插件/缩减/后台/深研/声明式/
-│   │                          Provider/压缩管道/循环内持久化/动态工具/Shell/模式/待办/路由）
+│   │                          Step17_AdditionalAIContext/Step18_CompactionPipeline/
+│   │                          Step19_InFunctionLoopCheckpointing(循环内检查点)/动态工具/Shell/模式/待办/路由）
 │   ├── AgentProviders/        真实示例在小写子目录：azure openai anthropic google-gemini
 │   │                          ollama onnx microsoft-copilot a2a custom dapr foundry
 │   │                          （顶层大写 Agent_With_* 多为 bin/obj 残留）
@@ -3532,15 +3566,19 @@ dotnet/samples/
 │   ├── ModelContextProtocol/  Agent_MCP_Server(实为客户端)/Server_Auth/PerRun_AuthHeaders/
 │   │                          LongRunningTask_Client/FoundryAgent_Hosted_MCP/ResponseAgent_Hosted_MCP
 │   ├── Harness/               Step01 Research ~ Step05 Loop + BuildYourOwnClaw 等
-│   ├── DevUI/ Evaluation/ AgentOpenTelemetry/ CompactionDemo/ DeclarativeAgents/
+│   ├── DevUI/ Evaluation/ AgentOpenTelemetry/ DeclarativeAgents/
+│   │                          ⚠️ CompactionDemo 仅 bin/obj 残留（git 零跟踪）
 ├── 03-workflows/
 │   ├── _StartHere/            01_Streaming ~ 07_WriterCriticWorkflow
 │   ├── Agents/ ConditionalEdges/ Concurrent/ Loop/ SharedStates/
-│   ├── Checkpoint/            AndResume/AndRehydrate/FromStore/WithHumanInTheLoop
-│   │                          （WithRedis 目录已无源码）
+│   ├── Checkpoint/            AndResume/AndRehydrate/WithHumanInTheLoop（git 跟踪仅此 3 个）
+│   │                          ⚠️ WithRedis、FromStore 目录均只剩 bin/obj、无源码
 │   ├── HumanInTheLoop/ Orchestration/(Handoff Magentic) Observability/ Visualization/
-│   ├── Declarative/           20 个 YAML 场景（CustomerSupport/DeepResearch/Marketing/
-│   │                          ToolApproval/ConfirmInput/InvokeMcpTool/AotCheckpointing...）
+│   ├── Declarative/           20 个子目录，但**含 .yaml 的只有 10 个**（ToolApproval/ConfirmInput/
+│   │                          InvokeMcpTool/InvokeFunctionTool/InvokeHttpRequest/InputArguments/
+│   │                          FileInput/FunctionTools/AotCheckpointing/InvokeFoundryToolboxMcp）
+│   │                          ⚠️ ExecuteCode/GenerateCode 零跟踪；OpenAIChatAgent/OpenAIResponseAgent 仅 launchSettings；
+│   │                          CustomerSupport/DeepResearch/Marketing/StudentTeacher 等自身无 yaml（代码驱动）
 │   └── Evaluation/
 ├── 04-hosting/
 │   ├── FoundryHostedAgents/   responses/(20+ Hosted-* 场景) invocations/ scripts/
@@ -3548,8 +3586,8 @@ dotnet/samples/
 │   └── DurableAgents/ DurableWorkflows/   仅 README → 外部 durable-extension 仓库
 └── 05-end-to-end/
     ├── A2AClientServer/ AGUIClientServer/ AGUIWebChat/
-    ├── AgentWebChat/          Aspire 全栈（AppHost/AgentHost/Web）
-    ├── AgentWithPurview/ AspNetAgentAuthorization/(Keycloak)
+    ├── AgentWebChat/          Aspire 全栈（AgentWebChat.AppHost/.AgentHost/.Web/.ServiceDefaults）
+    ├── AgentWithPurview/ AspNetAgentAuthorization/(keycloak 小写)
     ├── DevUIAspireIntegration/ Evaluation/(4 子示例) M365Agent/
 ```
 
@@ -3558,10 +3596,10 @@ dotnet/samples/
 1. **核心管道逐行精读**：`AIAgent.cs`、`AIAgentBuilder.cs`、`AIContextProvider.cs`、`ChatClientAgent.cs`、`ChatClientExtensions.cs`（默认装饰器栈）、`FunctionInvocationDelegatingAgent*.cs`、`ChatClientAgentOptions.cs` 等。
 2. **示例代码原样摘录**：所有代码块来自 `dotnet/samples/` 真实 Program.cs（可截短，未编造）。
 3. **分区源码核验**：工作流、MCP/A2A/Skills、记忆/RAG/压缩/Harness、托管/提供商/评估四个分区分别对照源码类声明与方法签名核验，关键结论再抽查原文。
-4. **反向 grep 证伪**：旧文档声称的 API（`WithAIContext`、`RetryAgent`、`UseFunctionInvocationMiddleware`、`MapMcpServer`、`MultiModelRouter`、`MapA2AServer`、`UseDevUI`、`ExpectedOutputEval` 等）在 `dotnet/src`、`samples`、`tests` 中确认零命中。
-5. **残留目录甄别**：`A2AAgent_AsFunctionTools`、`CheckpointWithRedis`、顶层 `Agent_With_*`、Durable 系列等只剩 bin/obj 或 README 的目录已标注，不作为 API 依据。
+4. **反向 grep 证伪**：旧文档声称的 API（`WithAIContext`、`RetryAgent`、`UseFunctionInvocationMiddleware`、`MapMcpServer`、`MultiModelRouter`、`MapA2AServer`、`UseDevUI`、`ExpectedOutputEval` 等）在 `dotnet/src`、`samples`、`tests` 中确认**无此独立 API**（注：`WithAIContext` 全字零命中，但 tests 里有 `…WithAIContextProvider…` 等长标识符的子串命中，不构成该 API 存在的证据）。
+5. **残留目录甄别**：`A2AAgent_AsFunctionTools`、`CheckpointWithRedis`、`CheckpointFromStore`、`CompactionDemo`、`01-get-started/07_agent_with_di`、`08_agent_web_api`、`08_web_api_agent`、`Agents/Agent_Step04b_RedisChatHistoryStorage`、Declarative 的 `ExecuteCode`/`GenerateCode`、顶层 `Agent_With_*`、Durable 系列等只剩 bin/obj 或 README 的目录已标注，不作为 API 依据；`06_host_your_agent` 仅「Has Moved」占位 README。
 
-> 两份旧文档（`MAF功能详解.md`、`关键概念对比.md`）按项目规则**保留原样**，内容已整合进本报告并修正。
+> 两份旧文档（`MAF功能详解.md`、`关键概念对比.md`）内容已整合进本报告并修正，**现已删除**（提交 6e8fdaa00 / 6155e9f84）。
 
 ---
 
@@ -3639,8 +3677,8 @@ return builder.UseLogging(_loggerFactory).UseOpenTelemetry().Build();
 
 **三个经典手法**：
 
-1. **静态类 + 双路径方法**：每个中间件一个静态类，`RunAsync` / `RunStreamingAsync` 成对提供，注册时一起传——流式不退化成「假流式」。
-2. **闭包工厂注入上下文**：`AuditTrailMiddleware.Create(auditLogger, sessionId)` 返回委托，把 sessionId 闭包进去。白话：像「预填表格」——把会话号提前填进审计这张表，之后每次执行都自动带着它，不用每次现问。审计事件三态：`agent_run_start`（输入摘要截断 500 字）/ `agent_run_end`（输出 + token 用量）/ `agent_run_error`（异常类型 + 消息，记完再 throw）。流式版手动持枚举器，**整条流枚举完才记聚合输出**（`AuditTrailRunMiddleware.cs:70`）。
+1. **静态类 + 双路径工厂**：中间件都是静态类，但**方法名不统一**——Guardrail/Approval 用 `RunAsync`/`RunStreamingAsync` 成对；AuditTrail 用 **`Create`/`CreateStreaming`**（`AuditTrailRunMiddleware.cs:18/62`）；FunctionCallLogging **只有 `Create`**，返回的是函数调用级委托（`FunctionCallLoggingMiddleware.cs:23`）。共同点是**流式与非流式分别提供**，注册时一起传——流式不退化成「假流式」。
+2. **闭包工厂注入上下文**：`AuditTrailMiddleware.Create(auditLogger, sessionId)` 返回委托，把 sessionId 闭包进去。白话：像「预填表格」——把会话号提前填进审计这张表，之后每次执行都自动带着它，不用每次现问。审计事件**四态**：`agent_run_start`（输入摘要截断 500 字）/ `agent_run_end` / `agent_run_error`（异常类型 + 消息，finally 记完再 throw）/ `agent_run_cancelled`（:140）。⚠️ token 用量**只有非流式 end 记录**（:29-39）；流式 end 记 `output(截断2000)+streaming:true`，**无 usage**（:150）。流式版手动持枚举器，**整条流枚举完才记聚合输出**（`AuditTrailRunMiddleware.cs:70`）。
 3. **⚠️ AsyncLocal 流式陷阱**（项目注释原话）：用 `AsyncLocal` 做工具轮次保护（`ToolRoundCap.Begin(rounds)`）时，**流式分支必须用 async 迭代器包裹整个枚举生命周期**——
 
    **白话理解**：AsyncLocal 是个「跟着请求走的临时储物柜」。非流式没问题：函数执行完才还柜子。但流式是"先返回一个取货单，货稍后才一件件取"——如果普通 lambda 里 `using` 开柜子，**函数一返回柜子就被收走了，可货还没开始取**！必须用 async 迭代器（`yield return`）把柜子撑到最后一件货取完。
@@ -3663,11 +3701,11 @@ private static async IAsyncEnumerable<AgentResponseUpdate> RunWithToolRoundCapSt
 }
 ```
 
-4. **OTel 自定义标签 + TraceId 关联**：中间件里 `Activity.Current.SetTag("...session_id", sessionId)`，并维护 `ConcurrentDictionary<TraceId, sessionId>` 供后台指标服务把遥测数据关联回会话。
+4. **OTel 自定义标签 + TraceId 关联**：中间件里 `act.SetTag("callcenter.tag.session_id", sessionId)` / `"callcenter.tag.agent_name"`（`AIAgentFactory.Middleware.cs:96-97`），并维护 `ConcurrentDictionary<string, string> AiSessionTraceMap`（键为 `TraceId.ToString()`，`AIAgentFactory.cs:29`）供后台指标服务（`MetricsWriterService.cs:83`）把遥测数据关联回会话。
 
 ### 28.4 自定义 CheckpointStore：Redis 版（填补官方示例空缺）
 
-官方 `CheckpointWithRedis` 示例只剩空目录，这个项目有完整实现（`RedisJsonCheckpointStore.cs`，另有 Postgres 版）。**模式**：继承 `JsonCheckpointStore`，重写三个方法：
+官方 `CheckpointWithRedis` 示例只剩空目录，这个项目有完整实现（`RedisJsonCheckpointStore.cs`，另有 Postgres 版）。**模式**：继承 `JsonCheckpointStore`，重写三个方法（下面以 Redis 版为例；**该项目生产实际接的是 Postgres 版**，见文末警示）：
 
 ```csharp
 public sealed class RedisJsonCheckpointStore : JsonCheckpointStore
@@ -3684,7 +3722,7 @@ public sealed class RedisJsonCheckpointStore : JsonCheckpointStore
 
     public override async ValueTask<JsonElement> RetrieveCheckpointAsync(string sessionId, CheckpointInfo key)
     {
-        var json = await /* Redis: HGET key key.CheckpointId */;
+        var json = await /* Redis: HGETALL key → 字典取 key.CheckpointId（整 Hash 拉回再取值，非按 field HGET） */;
         using var doc = JsonDocument.Parse(JsonTypeStripper.Strip(json));  // 剥离 $type 元数据再解析
         return doc.RootElement.Clone();
     }
@@ -3694,6 +3732,8 @@ public sealed class RedisJsonCheckpointStore : JsonCheckpointStore
 }
 // 接线：CheckpointManager.CreateJson(new RedisJsonCheckpointStore(...))
 ```
+
+> ⚠️ **别误解：Redis 版不是该项目的生产选择**。生产接线**显式禁用 Redis**——`Extensions.cs:82-83`：`CheckpointProvider.Redis => throw new InvalidOperationException("Redis 不支持作为 Checkpoint 存储，请使用 Postgres（持久化）或 InMemory")`；实际走 `:84 Postgres => new PostgresJsonCheckpointStore("Leo.CallCenterDataPg")`。`new RedisJsonCheckpointStore(` 只出现在**测试**里。本节讲的是「如何自定义 JsonCheckpointStore」这个**模式**（Redis 版是完整参考实现），不代表生产在用 Redis。
 
 **要点**：CheckpointInfo 只是「地址」（sessionId + checkpointId），完整快照在存储里；TTL 防无限堆积；跨版本恢复时注意序列化元数据（`$type`）兼容。
 
@@ -3706,7 +3746,7 @@ public class RedisChatHistoryProvider : ChatHistoryProvider
 {
     // ① 用 ProviderSessionState 把存储键放进 session.StateBag，随会话序列化自动持久化
     private readonly ProviderSessionState<SessionState> _sessionState =
-        new(_ => new SessionState(Guid.NewGuid().ToString("N")), nameof(RedisChatHistoryProvider));
+        new(_ => new SessionState(Guid.NewGuid().ToString("N")), GetType().Name);  // 实际用 GetType().Name（:62-64）
     public override IReadOnlyList<string> StateKeys => [_sessionState.StateKey];
 
     // ② 读历史：Hash field=消息序号 value=ChatMessage JSON，按序号排序反序列化
@@ -3715,10 +3755,12 @@ public class RedisChatHistoryProvider : ChatHistoryProvider
 
     // ③ 写历史：StoreChatHistoryAsync 追加新消息 + EXPIRE 续期
 }
-// 注册：ChatClientAgentOptions.ChatHistoryProvider = new RedisChatHistoryProvider(...)
+// 注册方式：ChatClientAgentOptions.ChatHistoryProvider = new RedisChatHistoryProvider(...)
 ```
 
-**要点**：session 里只存一个 GUID 键，历史本体在 Redis（带 TTL）——序列化后的 session 极小，适合分布式多实例。
+> ⚠️ **别误解：该项目生产并未启用 RedisChatHistoryProvider**。全仓 `new RedisChatHistoryProvider(` **只出现在它自己的 XML 注释示例**里（`RedisChatHistoryProvider.cs:25`），无任何生产实例化。实际用的是 **`ChatHistoryContextProvider`**（Postgres 双表版，见 28.13；`AIAgentFactory.cs:297-300`）。本节同样是讲「自定义 ChatHistoryProvider + ProviderSessionState」这个**模式**。
+
+**要点**：session 里只存一个 GUID 键，历史本体在外部存储（带 TTL）——序列化后的 session 极小，适合分布式多实例。
 
 ### 28.6 压缩管道工程化：配置驱动 + 业务保留提示词 + 指标装饰器
 
@@ -3747,7 +3789,7 @@ public static ChatClientBuilder UseCallCenterCompaction(
 ```
 
 **三个值得学的点**：
-1. **摘要提示词保留业务关键事实**：默认 prompt 明确要求「务必保留：订单号、退款金额、用户确认的决策、工作流当前阶段、用户诉求；省略工具细节和重复内容」——压缩不能把业务要素压没了。
+1. **摘要提示词保留业务关键事实**：默认 prompt 原文（`CompactionExtensions.cs:19-21`）「请总结以下客服对话，务必保留：订单号、退款金额、用户确认的决策、工作流当前阶段、用户**提出的**诉求。省略工具**调用**细节和重复内容。」——压缩不能把业务要素压没了。
 2. **廉价模型做摘要**：summarizerClient 与主模型分开，摘要用便宜模型。
 3. **自定义策略装饰器**（`MetricsRecordingCompactionStrategy`）：继承 `CompactionStrategy`，构造传 `base(_ => true)`（始终触发，实际触发交给内层），重写 `CompactCoreAsync(index, logger, ct)` 记录前后 `index.IncludedTokenCount` 与耗时，再委托内层管道。**这是给任何 CompactionStrategy 加横切能力的通用手法**。
 
@@ -3808,6 +3850,8 @@ public static (string EventType, object Data) ToSseEvent(this WorkflowEvent evt)
 };
 ```
 
+> ⚠️ **别误解：`WorkflowException` 不是 MAF 类型**。它是项目自建类（`CallCenter.Data/Models/WorkflowException.cs:8`，带 ErrorCode/Retryable/Severity）。MAF 的 `WorkflowErrorEvent(Exception? e)` 里只是普通 `Exception`——上面模式匹配能成立，是因为项目自己抛的是 WorkflowException。换别的项目要按自己的异常类型匹配。
+
 **要点**：`RequestInfoEvent`（人工介入请求）转成前端表单提示；错误事件带 `retryable` 标志让前端决定是否重试。这是「工作流引擎 + Web 实时交互」的标准接法（对比第 22 章 AG-UI 是现成协议，这里是自定义 SSE）。
 
 ### 28.10 checkpoint ≠ 聊天历史 ≠ 记忆（概念澄清）
@@ -3857,7 +3901,7 @@ return new ContentCaptureChatClient(chain, sessionId, agentName);
 ```
 
 **四个经典细节**：
-1. **⚠️ 含工具调用的响应必须原样放行**（`StandardPipelineFactory.cs:97` 注释原话）：输出过滤前先检查 `FunctionCallContent`，有就跳过过滤直接返回——**把工具调用响应当普通文本过滤会丢失 FunctionCallContent、中断工具循环**。这是输出安全中间件最容易踩的坑。
+1. **⚠️ 含工具调用的响应必须原样返回**（`StandardPipelineFactory.cs:97` 注释原话：「含工具调用的响应必须原样返回，避免丢失 FunctionCallContent 中断工具循环」）：输出过滤前先检查 `FunctionCallContent`，有就跳过过滤直接返回——**把工具调用响应当普通文本过滤会丢失 FunctionCallContent、中断工具循环**。这是输出安全中间件最容易踩的坑。
 2. **流式 PII 滑动窗口**：流式输出不能等全文再脱敏（那就不是流式了），用 20 字符的滑动窗口缓冲逐段过滤（`StreamingPiiWindowSize = 20`）。
 3. **超时转友好回复**：捕获非调用者取消的 `OperationCanceledException`，返回「服务响应超时，请稍后再试」的正常响应而不是抛异常——客服场景不能让超时炸掉对话。
 4. **轮次防护双层**：Agent 层 AsyncLocal 版（28.3）+ ChatClient 层装饰器版，后者天然按 FICC 迭代计数。
@@ -3905,7 +3949,9 @@ private static IChatClient CreateOpenAiChatClient(string apiKey, string baseUrl,
 
 ```
 两张表分工：
-  ai_chat_history      原始消息，sequence 递增，永不删除（事实源）
+  ai_chat_history      原始消息，sequence 递增，压缩链路不删（事实源）
+                       ⚠️ 但并非绝对「永不删除」：PostgresChatHistoryProvider.ClearAsync 含
+                       DELETE FROM ai_chat_history WHERE session_db_key=@SessionDbKey（:209）
   ai_session_memories  每会话一行：摘要文本 + cursor（已压缩到的序号）+ version（乐观锁）
 
 ProvideChatHistoryAsync 六步：
@@ -3961,7 +4007,7 @@ sequenceDiagram
 
 **五个生产要点**：
 1. **会话锁**（`IWorkflowLockProvider`）：同一会话的工作流必须串行——两条消息并发进同一流程会踩踏 state。白话：一个窗口一次只服务一位客户，俩人的材料混在一个抽屉里就乱了。
-2. **恢复用最新检查点**：`CheckpointManager.GetLatestCheckpointAsync(sessionId)`，不需要自己记 checkpointId。
+2. **恢复用最新检查点**：不需要自己记 checkpointId。⚠️ 注意 API 归属：MAF 确有 `CheckpointManager.GetLatestCheckpointAsync(sessionId)`（`CheckpointManager.cs:73`），但**该项目没调它**——而是自建同名私有方法（`WorkflowRunner.State.cs:107-116`），走 `_checkpointStore.RetrieveIndexAsync(sessionId, withParent: null)` 取列表**末元素** `checkpoints[^1]`。机制（用最新、不记 id）一致，实现是项目自己的。
 3. **PendingRequest 外置**：等待中的 RequestPort 请求存进业务状态表（ai_session_state），跨进程知道「在等什么」。白话：把「补材料通知单」贴冰箱上——家里谁（哪个进程/实例）打开冰箱都知道还缺什么材料。
 4. **重复确认防护**：流程已完成后用户再发「确认」，返回固定回复「该流程已处理完成，请勿重复确认」——幂等保护。白话：电梯按钮按十次也只来一部电梯，退款绝不能因为用户多说了句"确认"就退两次。
 5. **存储可降级**：`ICheckpointStore` 为 null 时用 InMemory（开发环境），生产注入 Postgres/Redis 实现（28.4）。
@@ -3984,23 +4030,47 @@ sequenceDiagram
 
 ---
 
-## 29. 上游变更日志（b2a0b47cf → 9fb8620f7）
+## 29. 上游变更日志（b2a0b47cf → 2b97ed509）
 
-> 2026-12-02 同步 fork 时带进来的 6 个上游提交，逐个查明性质与文档影响。**凡影响文档的均已核实并改进对应章节**。
+> 分两批同步：第一批 2026-12-02（6 个提交），第二批 2026-12-03（25 个提交）。逐个查明性质与文档影响。**凡影响文档的均已核实并改进对应章节**。
+
+### 29.1 第一批（b2a0b47cf → 9fb8620f7，6 个提交）
 
 | # | 提交 / PR | 性质 | 内容 | 文档影响 |
 |---|---|---|---|---|
-| 1 | `145f31bc9` #10427 | 依赖升级 + API 改名 | Azure.AI.Projects **3.0.0 GA**、MEAI 11.0.1、OpenAI 2.15.0；`GetProjectResponsesClient()` → `GetResponsesClient()`；`AsIChatClientWithStoredOutputDisabled` 新增泛型重载（支持 includeReasoningEncryptedContent）；FoundryAITool 适配 OpenAI 2.15.0 的 GA computer 工具 | 报告客户端创建代码均已用新名（6.10/7/10/11/24 章） |
-| 2 | `dab94e05a` #10477 | **破坏性 + 安全加固** | A2A Card URL 校验：`GetAIAgentAsync` / `card.AsAIAgent` 必须传 **allowedHosts 白名单**；`AllowAgentCardHostsInsecureHttp` 显式放行本地 http；**远程回复强制 assistant 角色**（防远程伪造 system/user 角色） | 15.1/15.4/24/26 章已更新；防角色伪造说明补进 15.1 |
-| 3 | `6b9db07a0` #10484 | **破坏性改名** | `Microsoft.Agents.AI.GitHub.Copilot` → `Microsoft.Agents.AI.Copilot`；`GitHubCopilotAgent` → `MicrosoftCopilotAgent`；SDK 迁到 Microsoft.Copilot.SDK 2.0.4，新增**权限请求回调**（`PermissionRequest` → `PermissionDecision.ApproveOnce()/Reject()`） | 24/27 章已更新 |
+| 1 | `145f31bc9` #10427 | 依赖升级 + API 改名 | Azure.AI.Projects **3.0.0 GA**、MEAI 11.0.1、OpenAI 2.15.0；`GetProjectResponsesClient()` → `GetResponsesClient()`（旧名在 3.0.0 仍可用，未删除）；`AsIChatClientWithStoredOutputDisabled` 新增泛型重载（支持 includeReasoningEncryptedContent）；FoundryAITool 的 **`CreateBrowserAutomationTool` 改返回 GA `BrowserAutomationTool`**（原 Preview 版 obsolete）。⚠️ 纠错：**不是** computer 工具——OpenAI .NET 2.13~2.15 **仍无 GA computer 工厂**，`CreateComputerTool` 继续用裸 JSON workaround（`FoundryAITool.cs:160-163`） | 报告客户端创建代码均已用新名（6.10/11/19/24 章；第 7 章无此调用，第 10 章用的是 AsIChatClientWithStoredOutputDisabled） |
+| 2 | `dab94e05a` #10477 | **破坏性 + 安全加固** | A2A Card URL 校验：`GetAIAgentAsync` / `card.AsAIAgent` 必须传 **allowedHosts 参数**（位置必填但**可空**：传 null=不限主机、空列表=全禁，见 `AgentCardExtensions.cs:27-29/217`）；`AllowAgentCardHostsInsecureHttp` 显式放行本地 http；**远程回复强制 assistant 角色**（防远程伪造 system/user 角色） | 15.1/15.4/24/26 章已更新；防角色伪造说明补进 15.1 |
+| 3 | `6b9db07a0` #10484 | **破坏性改名 + 挂点迁移** | `Microsoft.Agents.AI.GitHub.Copilot` → `Microsoft.Agents.AI.Copilot`；`GitHubCopilotAgent` → `MicrosoftCopilotAgent`；SDK 迁到 Microsoft.Copilot.SDK 2.0.4（**现值 2.0.3**，见新批次）。⚠️ 纠错：权限回调**不是新增**（旧 README 早有 `OnPermissionRequest`+`PermissionDecision.ApproveOnce()`）；真正破坏点是**挂点迁移** `OnPermissionRequest = …` → **`Permissions = new() { OnRequest = … }`** | 24/27 章已更新；挂点迁移补进 24 章 |
 | 4 | `791c3e6ad` #10487 | **破坏性语义反转** | Shell `ConfineWorkingDirectory`（默认 true）→ `DisableWorkingDirectoryResetOnEachCall`（默认 false）；明确"目录重置**不限制文件访问**"，真隔离要用 DockerShellExecutor | 6.8 章已更新 |
 | 5 | `a4fc6f26d` #10466 | 安全加固（fix） | 声明式工作流 PowerFx **表达式限制**：长度上限（可配）+ 嵌套 ≤500 层，构建期与求值期双重校验，超限抛 `DeclarativeActionException` | 20.9 章已补说明 |
-| 6 | `9fb8620f7` #10495 | 仅测试 | 跳过 flaky 的 Foundry annotation 流测试 | 无文档影响 |
+| 6 | `9fb8620f7` #10495 | 仅测试 | 跳过 flaky 的 Foundry annotation 流测试（⚠️ 该 Skip 已被后续 `0ff691aa7` #10497 **撤销**，恢复为普通 `[Fact]`，测试随 #10494 迁至 Responses 包） | 无文档影响 |
 
 **怎么读这张表**：
 - 3 个破坏性变更（#10477/#10484/#10487）意味着旧 API 被移除或语义改变——照着旧代码/旧文档写会编译失败或行为相反，本报告已全部按新 API 修正；
 - #10466 是安全修复：防恶意/损坏的 YAML 用超长、深嵌套表达式拖垮解析器；
 - #10427 是依赖 GA 升级，顺带的方法改名影响所有 Foundry 示例代码。
+
+### 29.2 第二批（9fb8620f7 → 2b97ed509，25 个提交，2026-12-03 合并）
+
+**.NET 关键提交**（其余为 Python 包改进/依赖 bump，与本报告 dotnet 范围无关，略）：
+
+| # | 提交 / PR | 性质 | 内容 | 文档影响 |
+|---|---|---|---|---|
+| 7 | `221963af6` #10494 | **破坏性：包拆分** | `Microsoft.Agents.AI.Foundry.Hosting` 拆为**核心包**（Agent 注册/SessionStore/CheckpointStore/Toolbox MCP/托管身份/监听端口）+ **`.Hosting.Responses`**（AddFoundryResponses/MapFoundryResponses/转换器/stored-output 检查）。扩展类改名 `ResponsesServiceCollectionExtensions`/`ResponsesHostApplicationBuilderExtensions`/`ResponsesEndpointRouteBuilderExtensions`；**命名空间不变**；`.Hosting.A2A` 仍空占位。决策文档 `docs/decisions/0057-dotnet-foundry-hosting-package-split.md` | 21.1 已补拆包说明与迁移指引 |
+| 8 | `5eb26f992` #10505 | 依赖固定版本 | Microsoft.Copilot.SDK **回 pin 2.0.2** | 24 章版本演进链已注 |
+| 9 | `2b97ed509` #10510 | 依赖升级 | 更新额外依赖；Copilot SDK **升到 2.0.3**（当前值，`Directory.Packages.props:118`） | 24 章已改现值 |
+| 10 | `feda07a20` #10504 | 依赖升级 | **Aspire 升级到 17** | 无 API 影响（示例 AppHost 包版本随之更新） |
+| 11 | `684bb4d89` #10506 | 工具升级 | analyzers / build / test tooling 更新 | 无文档影响 |
+| 12 | `bbb8496f5` #10498 | 安全加固 | Foundry Toolbox MCP **响应读取加边界限制**；`McpResponseLimitHandler` 移到 `dotnet/src/Shared/McpResponseLimit`（供多项目共享） | 无 API 影响（防超大 MCP 响应拖垮内存） |
+| 13 | `36115c5b9` #10499 | 示例增强 | `Agent_Step25_FoundryToolboxMcp` 启用 **tool search** | 27 章示例索引可留意 |
+| 14 | `da094d208` #10007 | 功能完善 | Foundry hosting **保留 MCP 执行契约** | 无文档影响 |
+| 15 | `0ff691aa7` #10497 | 仅测试 | 隔离 ResponsesProvider 单测；**撤销 #10495 的 flaky Skip** | 第一批条目 6 已注现状 |
+| 16 | `21af79fa7` #10126 | 文档 | 新增公共 API 命名与服务选项评审指南（`.github/instructions/dotnet.instructions.md`） | 无文档影响 |
+
+**怎么读第二批**：
+- 唯一破坏性是 **#10494 拆包**：用 Responses 托管必须改包引用为 `.Hosting.Responses`；扩展方法语法不用改代码，静态类写法要换类名。核心包与协议包**必须同版本配套**（共享 internals，不支持新旧混搭）。
+- Copilot SDK 版本三连跳（2.0.4→2.0.2→2.0.3）提醒：**报告写版本号要以 `Directory.Packages.props` 现值为准**，不要沿用某次提交说明里的数字。
+- #10498 是安全加固：限制 MCP 响应读取大小，属运行时防护，不改公共 API。
 
 **以后再同步上游时**：按本章格式追加新批次（提交范围 + 性质 + 文档影响），保持报告与代码一致。
 
@@ -4008,7 +4078,7 @@ sequenceDiagram
 
 ## 30. 易误解点备注（别踩坑）
 
-> 读文档 / 写代码时最容易想错的 20 个点。先扫一遍，能省很多调试时间。每条给「你以为 → 实际 → 详见」。
+> 读文档 / 写代码时最容易想错的 **30** 个点。先扫一遍，能省很多调试时间。每条给「你以为 → 实际 → 详见」。
 
 | # | 你以为 | 实际 | 详见 |
 |---|---|---|---|
@@ -4028,7 +4098,7 @@ sequenceDiagram
 | 14 | 审批 = 线程阻塞在那等 | 本次 Run **结束/存档**，材料到了再恢复 | 6.3 / 20.7 |
 | 15 | checkpoint = 聊天记录 | 是**流程快照**；聊天历史另存 | 28.10 |
 | 16 | A2A 断线重连 = 断点续传 | 是**重放**同一任务流（先快照后更新） | 15.3 |
-| 17 | AsAIAgent(tools:) 覆盖默认工具 | 是**并集** | 6.7 |
+| 17 | AsAIAgent(tools:) 覆盖默认工具 | 是**并集**。⚠️ 机制分两处：请求级工具并集发生在 `ChatClientAgent.cs:672-695`（RunAsync 时 concatenate，`ChatClientAgentRunOptions.cs:54` 明写 "unioned"）；`IChatClient.AsAIAgent(tools:)` 工厂只是赋值；Foundry 持久 Agent 的 `AsAIAgent(tools:)` 才有 in-proc tools 合并（`AIProjectClientExtensions.cs:363-364`） | 6.7 |
 | 18 | 请求的 Instructions 覆盖默认人设 | 是**拼接** | 3.1 |
 | 19 | 装上 OTel 就有遥测数据 | sourceName 必须与 TracerProvider 的 **AddSource 一致** | 12 |
 | 20 | checkpoint 恢复时可以随便改图 | **拓扑与执行器 Id 必须一致**，否则对不上号 | 20.6 |
@@ -4046,4 +4116,4 @@ sequenceDiagram
 ---
 
 *报告完成时间：2026-12-02*
-*基于 dotnet/ 源码精读与示例验证；API 核对至 main 分支提交 `9fb8620f7`（已同步上游破坏性变更：Shell 工作目录选项、Copilot 包改名、A2A Card 地址校验、Azure.AI.Projects 3.0.0 GA 的 GetResponsesClient 改名）*
+*基于 dotnet/ 源码精读与示例验证；API 核对至 main 分支提交 `2b97ed509`（已同步上游破坏性变更：Shell 工作目录选项、Copilot 包改名+Permissions.OnRequest 挂点迁移、A2A Card 地址校验、Azure.AI.Projects 3.0.0 GA 的 GetResponsesClient 改名、**Foundry Hosting 包拆分 #10494**）。2026-12-03 全文按源码逐章复核修正（1 高危+12 中危+24 低危），详见第 29 章变更日志。*
